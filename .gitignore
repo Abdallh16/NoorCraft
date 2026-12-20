@@ -1,0 +1,14 @@
+# the signing key never belongs in version control
+keystore/
+*.jks
+*.keystore
+keystore.properties
+
+# build outputs and caches
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.apk
+*.aab

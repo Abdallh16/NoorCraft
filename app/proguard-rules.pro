@@ -1,0 +1,1 @@
+-keep class studio.noorcut.app.core.model.** { *; }
