@@ -251,6 +251,7 @@ object DocRenderer {
         LayerKind.TEXT -> drawTextLayer(c, doc, layer, 255)
         LayerKind.SHAPE -> drawShapeLayer(c, layer, b.width(), b.height(), 255, assetsDir)
         LayerKind.IMAGE -> drawImageLayer(c, layer, b.width(), b.height(), assetsDir, 255)
+        LayerKind.DRAWING -> drawDrawingLayer(c, doc, layer, 255)
         LayerKind.BACKGROUND -> Unit
       }
       // crop to the ink: a wide text box scaled down to a 34dp chip shows nothing,
@@ -438,6 +439,7 @@ object DocRenderer {
         val bh = ih * s
         RectF((cw - bw) / 2f, (ch - bh) / 2f, (cw + bw) / 2f, (ch + bh) / 2f)
       }
+      LayerKind.DRAWING -> RectF(0f, 0f, cw, ch)
       LayerKind.BACKGROUND -> RectF(0f, 0f, cw, ch)
     }
   }
@@ -476,9 +478,48 @@ object DocRenderer {
       LayerKind.TEXT -> drawTextLayer(canvas, doc, layer, alpha)
       LayerKind.SHAPE -> drawShapeLayer(canvas, layer, b.width(), b.height(), alpha, assetsDir)
       LayerKind.IMAGE -> drawImageLayer(canvas, layer, b.width(), b.height(), assetsDir, alpha)
+      LayerKind.DRAWING -> drawDrawingLayer(canvas, doc, layer, alpha)
       LayerKind.BACKGROUND -> Unit
     }
     canvas.restoreToCount(saved)
+  }
+
+  private fun drawDrawingLayer(canvas: Canvas, doc: Doc, layer: LayerModel, alpha: Int) {
+    val strokes = layer.drawing?.strokes ?: return
+    if (strokes.isEmpty()) return
+    val halfW = doc.width / 2f
+    val halfH = doc.height / 2f
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      style = Paint.Style.STROKE
+      strokeCap = Paint.Cap.ROUND
+      strokeJoin = Paint.Join.ROUND
+    }
+    val path = Path()
+    for (s in strokes) {
+      val pts = s.points
+      if (pts.isEmpty()) continue
+      paint.color = s.color
+      paint.alpha = alpha
+      paint.strokeWidth = s.width.coerceAtLeast(1f)
+      if (pts.size == 1) {
+        paint.style = Paint.Style.FILL
+        canvas.drawCircle(pts[0].x - halfW, pts[0].y - halfH, s.width / 2f, paint)
+        paint.style = Paint.Style.STROKE
+        continue
+      }
+      path.reset()
+      path.moveTo(pts[0].x - halfW, pts[0].y - halfH)
+      for (i in 1 until pts.size) {
+        val prev = pts[i - 1]
+        val cur = pts[i]
+        val mx = (prev.x + cur.x) / 2f - halfW
+        val my = (prev.y + cur.y) / 2f - halfH
+        path.quadTo(prev.x - halfW, prev.y - halfH, mx, my)
+      }
+      val last = pts.last()
+      path.lineTo(last.x - halfW, last.y - halfH)
+      canvas.drawPath(path, paint)
+    }
   }
 
   private fun drawBackgroundLayer(canvas: Canvas, doc: Doc, layer: LayerModel, assetsDir: File) {
@@ -1217,7 +1258,7 @@ object DocRenderer {
   fun hitTest(doc: Doc, x: Float, y: Float): LayerModel? {
     for (layer in doc.layers.asReversed()) {
       if (!layer.visible || layer.locked) continue
-      if (layer.kind == LayerKind.BACKGROUND) continue
+      if (layer.kind == LayerKind.BACKGROUND || layer.kind == LayerKind.DRAWING) continue
       val b = boundsOf(doc, layer)
       val cx = b.centerX() + layer.transform.x
       val cy = b.centerY() + layer.transform.y

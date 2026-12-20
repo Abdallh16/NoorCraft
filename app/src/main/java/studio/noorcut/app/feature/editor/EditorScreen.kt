@@ -47,6 +47,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Redo
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.TextFields
@@ -167,6 +169,11 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
   var rotCenter by remember { mutableStateOf(Offset.Zero) }
   var rotStart by remember { mutableStateOf(0f) }
   var rotBase by remember { mutableStateOf(0f) }
+
+  var drawColor by remember { mutableStateOf(0xFF0F172A.toInt()) }
+  var drawWidth by remember { mutableStateOf(12f) }
+  var liveStroke by remember { mutableStateOf<List<Offset>>(emptyList()) }
+  val isDrawing = activeTool == "draw"
 
   val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
     if (uri != null) vm.addImage(uri)
@@ -483,16 +490,19 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                 drawRoundRect(handleFill, topLeft = Offset(x - w / 2f, y - h / 2f), size = Size(w, h), cornerRadius = corner)
                 drawRoundRect(ring, topLeft = Offset(x - w / 2f, y - h / 2f), size = Size(w, h), cornerRadius = corner, style = Stroke(width = ringW))
               }
-              if (tiny) {
-                drawRoundRect(Color.White.copy(alpha = 0.9f), topLeft = Offset(cx - hw, cy - hh), size = Size(hw * 2f, hh * 2f), cornerRadius = corner, style = Stroke(width = 2.6f))
-                drawRoundRect(accent, topLeft = Offset(cx - hw, cy - hh), size = Size(hw * 2f, hh * 2f), cornerRadius = corner, style = Stroke(width = 1.dp.toPx()))
-                squareAt(cx - hw - out, cy + hh + out, "scale")
-                squareAt(cx + hw + out, cy + hh + out, "rotate")
-              } else {
-                squareAt(cx - hw, cy - hh, "scale")
-                squareAt(cx + hw, cy - hh, "scale")
-                squareAt(cx - hw, cy + hh, "scale")
-                squareAt(cx + hw, cy + hh, "rotate")
+              val selRot = selected.transform.rotation + (if (dragId == selected.id) dragRot else 0f)
+              withTransform({ rotate(selRot, Offset(cx, cy)) }) {
+                if (tiny) {
+                  drawRoundRect(Color.White.copy(alpha = 0.9f), topLeft = Offset(cx - hw, cy - hh), size = Size(hw * 2f, hh * 2f), cornerRadius = corner, style = Stroke(width = 2.6f))
+                  drawRoundRect(accent, topLeft = Offset(cx - hw, cy - hh), size = Size(hw * 2f, hh * 2f), cornerRadius = corner, style = Stroke(width = 1.dp.toPx()))
+                  squareAt(cx - hw - out, cy + hh + out, "scale")
+                  squareAt(cx + hw + out, cy + hh + out, "rotate")
+                } else {
+                  squareAt(cx - hw, cy - hh, "scale")
+                  squareAt(cx + hw, cy - hh, "scale")
+                  squareAt(cx - hw, cy + hh, "scale")
+                  squareAt(cx + hw, cy + hh, "rotate")
+                }
               }
               guidesV.forEach { gx ->
                 val px = gx * k
@@ -501,6 +511,26 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
               guidesH.forEach { gy ->
                 val py = gy * k
                 drawLine(GuideColor, Offset(0f, py), Offset(size.width, py), strokeWidth = 1.6f)
+              }
+            }
+          }
+
+          if (isDrawing && liveStroke.isNotEmpty()) {
+            Canvas(Modifier.matchParentSize()) {
+              val k = size.width / doc.width.toFloat()
+              val strokePx = (drawWidth * k).coerceAtLeast(1.5f)
+              val path = androidx.compose.ui.graphics.Path()
+              if (liveStroke.size == 1) {
+                drawCircle(Color(drawColor), radius = strokePx / 2f, center = liveStroke[0])
+              } else {
+                path.moveTo(liveStroke[0].x, liveStroke[0].y)
+                for (i in 1 until liveStroke.size) {
+                  val p0 = liveStroke[i - 1]
+                  val p1 = liveStroke[i]
+                  path.quadraticTo(p0.x, p0.y, (p0.x + p1.x) / 2f, (p0.y + p1.y) / 2f)
+                }
+                path.lineTo(liveStroke.last().x, liveStroke.last().y)
+                drawPath(path, Color(drawColor), style = Stroke(width = strokePx, cap = StrokeCap.Round, join = androidx.compose.ui.graphics.StrokeJoin.Round))
               }
             }
           }
@@ -529,14 +559,39 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           Box(
             Modifier
               .matchParentSize()
-              .pointerInput(doc.id) {
+              .pointerInput(doc.id, isDrawing, drawColor, drawWidth) {
                 val slop = viewConfiguration.touchSlop
                 awaitEachGesture {
                   val down = awaitFirstDown(requireUnconsumed = false)
                   val k = size.width.toFloat() / doc.width.toFloat()
+                  if (isDrawing) {
+                    val pts = mutableListOf(down.position)
+                    liveStroke = pts.toList()
+                    down.consume()
+                    while (true) {
+                      val ev = awaitPointerEvent()
+                      val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                      if (!ch.pressed) break
+                      val last = pts.last()
+                      if ((ch.position - last).getDistance() >= 2.5f) {
+                        pts.add(ch.position)
+                        liveStroke = pts.toList()
+                      }
+                      ch.consume()
+                    }
+                    val docPts = pts.map {
+                      studio.noorcut.app.core.model.DrawPoint(
+                        x = (it.x / k).coerceIn(0f, doc.width.toFloat()),
+                        y = (it.y / k).coerceIn(0f, doc.height.toFloat())
+                      )
+                    }
+                    liveStroke = emptyList()
+                    vm.addDrawingStroke(docPts, drawColor, drawWidth)
+                    return@awaitEachGesture
+                  }
                   val d0 = vm.state.value.doc
                   val selId = vm.state.value.selectedId
-                  val sel0 = d0.layers.firstOrNull { it.id == selId && !it.locked && it.kind != LayerKind.BACKGROUND }
+                  val sel0 = d0.layers.firstOrNull { it.id == selId && !it.locked && it.kind != LayerKind.BACKGROUND && it.kind != LayerKind.DRAWING }
 
                   var mode = "pan"
                   var target: LayerModel? = null
@@ -549,16 +604,18 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                     val cy = (b.centerY() + sel0.transform.y) * k
                     val hw = b.width() * sel0.transform.scale / 2f * k
                     val hh = b.height() * sel0.transform.scale / 2f * k
-                    // the corner squares are the hit targets: scale on three of them, rotate on
-                    // the fourth. Delete lives in the panel, not on the canvas.
                     val hitR = 30.dp.toPx()
-                    // the small-object handles are drawn outside the box, so their hit areas move too
                     val tinyHit = minOf(hw, hh) * 2f < 64.dp.toPx()
                     val outHit = if (tinyHit) 24.dp.toPx() else 0f
-                    val tl = Offset(cx - hw, cy - hh)
-                    val tr = Offset(cx + hw, cy - hh)
-                    val bl = if (tinyHit) Offset(cx - hw - outHit, cy + hh + outHit) else Offset(cx - hw, cy + hh)
-                    val br = if (tinyHit) Offset(cx + hw + outHit, cy + hh + outHit) else Offset(cx + hw, cy + hh)
+                    val rad = Math.toRadians(sel0.transform.rotation.toDouble())
+                    val cosA = kotlin.math.cos(rad).toFloat()
+                    val sinA = kotlin.math.sin(rad).toFloat()
+                    fun rotCorner(dx: Float, dy: Float): Offset =
+                      Offset(cx + dx * cosA - dy * sinA, cy + dx * sinA + dy * cosA)
+                    val tl = rotCorner(-hw, -hh)
+                    val tr = rotCorner(hw, -hh)
+                    val bl = if (tinyHit) rotCorner(-hw - outHit, hh + outHit) else rotCorner(-hw, hh)
+                    val br = if (tinyHit) rotCorner(hw + outHit, hh + outHit) else rotCorner(hw, hh)
                     if ((down.position - br).getDistance() < hitR) {
                       mode = "rotate"
                       target = sel0
@@ -679,7 +736,11 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           onPickShapeImage = { pickShapeImage.launch("image/*") },
           onImport = { importAny.launch("*/*") },
           fontTick = fontTick,
-          onLayerPicked = { id -> activeTool = ""; vm.select(id) }
+          onLayerPicked = { id -> activeTool = ""; vm.select(id) },
+          drawColor = drawColor,
+          drawWidth = drawWidth,
+          onDrawColor = { drawColor = it; pickColor(it) },
+          onDrawWidth = { drawWidth = it }
         )
       }
     }
@@ -728,7 +789,7 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
         SubChip("عنصر", true) { activeTool = "elements"; openSlot = "" },
         SubChip("شكل", true) { vm.addShape("rect"); openSlot = "" },
         SubChip("خلفية", true) { activeTool = "background"; openSlot = "" },
-        SubChip("رسم حر", false) {}
+        SubChip("رسم حر", true) { vm.select(null); activeTool = "draw"; openSlot = "" }
       )
       "transform" -> listOf(
         SubChip("تحجيم", selected != null) { activeTool = "" },
@@ -905,7 +966,7 @@ private fun EditorTopBar(
     // tiny corner badge so the step count never collides with the undo/redo icon stroke
     IconButton(onClick = onUndo, enabled = canUndo, modifier = Modifier.size(40.dp)) {
       Box(Modifier.size(28.dp)) {
-        Icon(Icons.Filled.Undo, contentDescription = t.undo, tint = if (canUndo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline, modifier = Modifier.size(22.dp).align(Alignment.Center))
+        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = t.undo, tint = if (canUndo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline, modifier = Modifier.size(22.dp).align(Alignment.Center))
         if (undoDepth > 0) {
           Text(
             "$undoDepth",
@@ -919,7 +980,7 @@ private fun EditorTopBar(
     }
     IconButton(onClick = onRedo, enabled = canRedo, modifier = Modifier.size(40.dp)) {
       Box(Modifier.size(28.dp)) {
-        Icon(Icons.Filled.Redo, contentDescription = t.redo, tint = if (canRedo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline, modifier = Modifier.size(22.dp).align(Alignment.Center))
+        Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = t.redo, tint = if (canRedo) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outline, modifier = Modifier.size(22.dp).align(Alignment.Center))
         if (redoDepth > 0) {
           Text(
             "$redoDepth",
@@ -1033,9 +1094,13 @@ private fun EditorSheet(
   fontTick: Int = 0,
   onPickBackground: () -> Unit,
   onPickShapeImage: () -> Unit = {},
-  onLayerPicked: (String) -> Unit
+  onLayerPicked: (String) -> Unit,
+  drawColor: Int = 0xFF0F172A.toInt(),
+  drawWidth: Float = 12f,
+  onDrawColor: (Int) -> Unit = {},
+  onDrawWidth: (Float) -> Unit = {}
 ) {
-  val sheetH = if (tool == "layers") LayersSheetHeight else SheetHeight
+  val sheetH = if (tool == "layers") LayersSheetHeight else if (tool == "draw") 176.dp else SheetHeight
   Surface(
     modifier = modifier.fillMaxWidth().height(sheetH),
     color = MaterialTheme.colorScheme.surface,
@@ -1052,6 +1117,7 @@ private fun EditorSheet(
         }
         Text(
           text = when {
+            tool == "draw" -> "رسم حر"
             tool == "layers" -> t.layers
             tool == "background" -> t.background
             tool == "elements" -> t.elements
@@ -1077,6 +1143,15 @@ private fun EditorSheet(
           .padding(horizontal = 16.dp).padding(bottom = 8.dp)
       ) {
         when {
+          tool == "draw" -> {
+            FlowRow(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.Center) {
+              RowColors.forEach { c ->
+                Swatch(c, selected = drawColor == c, 28) { onDrawColor(c) }
+              }
+            }
+            Spacer(Modifier.height(6.dp))
+            SliderRow("السمك", drawWidth, 2f..60f) { onDrawWidth(it) }
+          }
           tool == "elements" -> ElementLibrary(
             onPick = { key ->
               if (key.startsWith("group:")) vm.addGroupPreset(key.removePrefix("group:"))

@@ -193,6 +193,30 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
     commit(_state.value.doc.copy(layers = _state.value.doc.layers + layer), layer.id)
   }
 
+  /** Appends a freehand vector stroke to the topmost drawing layer (or creates one). */
+  fun addDrawingStroke(points: List<studio.noorcut.app.core.model.DrawPoint>, color: Int, width: Float) {
+    if (points.isEmpty()) return
+    val stroke = studio.noorcut.app.core.model.DrawStroke(
+      points = points,
+      color = color,
+      width = width.coerceIn(1f, 120f)
+    )
+    val doc = _state.value.doc
+    val last = doc.layers.lastOrNull()
+    val layers = if (last != null && last.kind == LayerKind.DRAWING && !last.locked) {
+      val existing = last.drawing?.strokes ?: emptyList()
+      doc.layers.dropLast(1) + last.copy(drawing = studio.noorcut.app.core.model.DrawingProps(existing + stroke))
+    } else {
+      doc.layers + LayerModel(
+        id = UUID.randomUUID().toString(),
+        kind = LayerKind.DRAWING,
+        name = "رسم حر",
+        drawing = studio.noorcut.app.core.model.DrawingProps(listOf(stroke))
+      )
+    }
+    commit(doc.copy(layers = layers), _state.value.selectedId)
+  }
+
   /** Ready-made pieces from the element library: each one lands as a group, so it moves,
    *  scales and duplicates as a single object instead of three loose layers. */
   fun addGroupPreset(key: String) {

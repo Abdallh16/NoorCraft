@@ -13,7 +13,25 @@ data class LayerTransform(
 )
 
 @Serializable
-enum class LayerKind { TEXT, SHAPE, IMAGE, BACKGROUND }
+enum class LayerKind { TEXT, SHAPE, IMAGE, BACKGROUND, DRAWING }
+
+@Serializable
+data class DrawPoint(
+  val x: Float = 0f,
+  val y: Float = 0f
+)
+
+@Serializable
+data class DrawStroke(
+  val points: List<DrawPoint> = emptyList(),
+  val color: Int = 0xFF0F172A.toInt(),
+  val width: Float = 10f
+)
+
+@Serializable
+data class DrawingProps(
+  val strokes: List<DrawStroke> = emptyList()
+)
 
 /** Style for one character range inside a text layer. Ranges are UTF-16 offsets into the
  *  layer's text, so Arabic shaping and the RTL run order are untouched: the platform
@@ -122,7 +140,8 @@ data class LayerModel(
   val transform: LayerTransform = LayerTransform(),
   val text: TextProps? = null,
   val shape: ShapeProps? = null,
-  val image: ImageProps? = null
+  val image: ImageProps? = null,
+  val drawing: DrawingProps? = null
 )
 
 @Serializable
