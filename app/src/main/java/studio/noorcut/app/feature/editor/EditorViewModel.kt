@@ -1043,7 +1043,9 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
   }
 
   /** Trims the document to [rect] (canvas coordinates) and shifts every layer so the
-   *  design that was visible inside that rect stays exactly where it was. */
+   *  design that was visible inside that rect stays exactly where it was. Any layer
+   *  that ends up completely outside the new canvas is moved back inside, nearest to
+   *  where it was, without changing its size, rotation or opacity. */
   fun applyCrop(left: Float, top: Float, width: Float, height: Float) {
     val doc = _state.value.doc
     val w = width.toInt().coerceIn(64, 8192)
@@ -1054,25 +1056,130 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
     // them where they were in the artwork. Drawings are the exception: their strokes are stored in
     // absolute canvas coordinates, so a centre-relative shift moves them by half the size change
     // on top of the crop - that is why a stroke drawn after a crop landed away from the finger.
-    val layers = doc.layers.map { l ->
+    val shifted = doc.layers.map { l ->
       if (l.kind == LayerKind.DRAWING) {
         l.copy(transform = l.transform.copy(x = l.transform.x - left, y = l.transform.y - top))
       } else {
         l.copy(transform = l.transform.copy(x = l.transform.x + dx, y = l.transform.y + dy))
       }
     }
-    // what the crop trimmed is not a mistake he made: keep those layers, but do not warn about them
-    val cropped = doc.copy(width = w, height = h, layers = layers, cropMuted = emptyList())
-    val muted = layers.filter { l ->
-      if (!l.visible || l.kind == LayerKind.BACKGROUND) return@filter false
-      val b = DocRenderer.boundsOf(cropped, l)
-      val hw = b.width() * l.transform.scale / 2f
-      val hh = b.height() * l.transform.scale / 2f
-      val cx = b.centerX() + l.transform.x
-      val cy = b.centerY() + l.transform.y
-      cx - hw < -1f || cx + hw > w + 1f || cy - hh < -1f || cy + hh > h + 1f
-    }.map { it.id }
-    commit(cropped.copy(cropMuted = muted), _state.value.selectedId)
+    val cropped = doc.copy(width = w, height = h, layers = shifted, cropMuted = emptyList())
+    val cw = w.toFloat()
+    val ch = h.toFloat()
+    val reachable = shifted.map { l ->
+      val wb = layerWorldBounds(cropped, l) ?: return@map l
+      val outside = wb.right <= 0f || wb.left >= cw || wb.bottom <= 0f || wb.top >= ch
+      if (!outside) return@map l
+      val shiftX = shiftAxisInto(wb.left, wb.right, cw)
+      val shiftY = shiftAxisInto(wb.top, wb.bottom, ch)
+      if (shiftX == 0f && shiftY == 0f) l
+      else l.copy(transform = l.transform.copy(x = l.transform.x + shiftX, y = l.transform.y + shiftY))
+    }
+    commit(cropped.copy(layers = reachable, cropMuted = emptyList()), _state.value.selectedId)
+  }
+
+  /** Axis-aligned bounds of [layer] in [doc] canvas coordinates, matching DocRenderer.drawLayer. */
+  private fun layerWorldBounds(doc: Doc, layer: LayerModel): android.graphics.RectF? {
+    val pivotX: Float
+    val pivotY: Float
+    val content: android.graphics.RectF
+    val scale: Float
+    val fx: Float
+    val fy: Float
+    when (layer.kind) {
+      LayerKind.DRAWING -> {
+        val strokes = layer.drawing?.strokes ?: return null
+        var sMinX = Float.POSITIVE_INFINITY
+        var sMinY = Float.POSITIVE_INFINITY
+        var sMaxX = Float.NEGATIVE_INFINITY
+        var sMaxY = Float.NEGATIVE_INFINITY
+        for (s in strokes) {
+          val halfStroke = s.width.coerceAtLeast(1f) / 2f
+          for (pt in s.points) {
+            sMinX = minOf(sMinX, pt.x - halfStroke)
+            sMinY = minOf(sMinY, pt.y - halfStroke)
+            sMaxX = maxOf(sMaxX, pt.x + halfStroke)
+            sMaxY = maxOf(sMaxY, pt.y + halfStroke)
+          }
+        }
+        if (sMinX > sMaxX || sMinY > sMaxY) return null
+        pivotX = doc.width / 2f
+        pivotY = doc.height / 2f
+        content = android.graphics.RectF(sMinX, sMinY, sMaxX, sMaxY)
+        scale = layer.transform.scale
+        fx = if (layer.transform.flipX) -1f else 1f
+        fy = if (layer.transform.flipY) -1f else 1f
+      }
+      LayerKind.BACKGROUND -> {
+        val b = DocRenderer.boundsOf(doc, layer)
+        pivotX = b.centerX()
+        pivotY = b.centerY()
+        content = b
+        scale = 1f
+        fx = 1f
+        fy = 1f
+      }
+      LayerKind.TEXT -> {
+        val b = DocRenderer.boundsOf(doc, layer)
+        pivotX = b.centerX()
+        pivotY = b.centerY()
+        content = DocRenderer.inkBoundsOf(doc, layer)
+        scale = layer.transform.scale
+        fx = if (layer.transform.flipX) -1f else 1f
+        fy = if (layer.transform.flipY) -1f else 1f
+      }
+      LayerKind.SHAPE, LayerKind.IMAGE -> {
+        val b = DocRenderer.boundsOf(doc, layer)
+        pivotX = b.centerX()
+        pivotY = b.centerY()
+        content = b
+        scale = layer.transform.scale
+        fx = if (layer.transform.flipX) -1f else 1f
+        fy = if (layer.transform.flipY) -1f else 1f
+      }
+    }
+    val cx = pivotX + layer.transform.x
+    val cy = pivotY + layer.transform.y
+    val rad = Math.toRadians(layer.transform.rotation.toDouble())
+    val cos = Math.cos(rad).toFloat()
+    val sin = Math.sin(rad).toFloat()
+    val sx = scale * fx
+    val sy = scale * fy
+    val l = (content.left - pivotX) * sx
+    val r = (content.right - pivotX) * sx
+    val t = (content.top - pivotY) * sy
+    val bo = (content.bottom - pivotY) * sy
+    val xs = floatArrayOf(
+      cx + (l * cos - t * sin),
+      cx + (r * cos - t * sin),
+      cx + (r * cos - bo * sin),
+      cx + (l * cos - bo * sin)
+    )
+    val ys = floatArrayOf(
+      cy + (l * sin + t * cos),
+      cy + (r * sin + t * cos),
+      cy + (r * sin + bo * cos),
+      cy + (l * sin + bo * cos)
+    )
+    val minX = minOf(xs[0], xs[1], xs[2], xs[3])
+    val maxX = maxOf(xs[0], xs[1], xs[2], xs[3])
+    val minY = minOf(ys[0], ys[1], ys[2], ys[3])
+    val maxY = maxOf(ys[0], ys[1], ys[2], ys[3])
+    if (!minX.isFinite() || !minY.isFinite() || !maxX.isFinite() || !maxY.isFinite()) return null
+    return android.graphics.RectF(minX, minY, maxX, maxY)
+  }
+
+  private fun shiftAxisInto(min: Float, max: Float, limit: Float): Float = when {
+    max - min <= limit -> when {
+      min < 0f -> -min
+      max > limit -> limit - max
+      else -> 0f
+    }
+    else -> when {
+      min > 0f -> -min
+      max < limit -> limit - max
+      else -> 0f
+    }
   }
 
   fun setBackground(color: Int) {
