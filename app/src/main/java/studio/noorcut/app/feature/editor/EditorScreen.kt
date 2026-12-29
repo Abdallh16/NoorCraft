@@ -216,15 +216,38 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
   val isDrawing = activeTool == "draw"
 
   var eraseWidth by remember { mutableStateOf(48f) }
-  var liveErasePts by remember { mutableStateOf<List<studio.noorcut.app.core.model.DrawPoint>>(emptyList()) }
+  val liveErasePendingPts = remember { ArrayList<studio.noorcut.app.core.model.DrawPoint>() }
+  var liveErasePendingDirty by remember { mutableStateOf(false) }
+  var isEraseDragging by remember { mutableStateOf(false) }
+  var eraseDragTick by remember { mutableIntStateOf(0) }
   var liveEraseNormWidth by remember { mutableStateOf(0.08f) }
   var liveEraseCursor by remember { mutableStateOf<Offset?>(null) }
+  var eraseFinalizedLayer by remember { mutableStateOf<LayerModel?>(null) }
+  var eraseFinalizedComposite by remember { mutableStateOf<Bitmap?>(null) }
+  val clearLiveErase: () -> Unit = {
+    liveErasePendingDirty = false
+    liveErasePendingPts.clear()
+    isEraseDragging = false
+    liveEraseCursor = null
+  }
   val isErasing = activeTool == "erase" && selected?.kind == LayerKind.IMAGE
+  LaunchedEffect(isEraseDragging) {
+    if (!isEraseDragging) return@LaunchedEffect
+    while (isEraseDragging) {
+      withFrameNanos {
+        if (liveErasePendingDirty) {
+          liveErasePendingDirty = false
+          eraseDragTick++
+        }
+      }
+    }
+  }
   LaunchedEffect(activeTool, selected?.id, selected?.kind) {
     if (activeTool == "erase" && (selected == null || selected.kind != LayerKind.IMAGE)) {
       activeTool = ""
-      liveErasePts = emptyList()
-      liveEraseCursor = null
+      clearLiveErase()
+      eraseFinalizedLayer = null
+      eraseFinalizedComposite = null
       if (openSlot == "obj:مسح") openSlot = ""
     }
   }
@@ -303,8 +326,9 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
     if (activeTool == "erase") {
       activeTool = ""
       openSlot = ""
-      liveErasePts = emptyList()
-      liveEraseCursor = null
+      clearLiveErase()
+      eraseFinalizedLayer = null
+      eraseFinalizedComposite = null
     } else if (sheetOpen) {
       activeTool = ""
       vm.select(null)
@@ -451,43 +475,131 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
               below to above
             }
           }
-          val eraseBufHolder = remember {
+          val latestEraseSplit by rememberUpdatedState(eraseSplit)
+          val eraseSplitHalfHolder = remember {
             object {
-              var index = 0
-              val bufs = arrayOfNulls<Bitmap>(3)
-              fun release() {
-                for (i in bufs.indices) {
-                  bufs[i]?.let { if (!it.isRecycled) it.recycle() }
-                  bufs[i] = null
+              var pair: Pair<Bitmap, Bitmap>? = null
+              fun release(src: Pair<Bitmap, Bitmap>? = null) {
+                pair?.let { (b, a) ->
+                  if (!b.isRecycled && b !== src?.first) b.recycle()
+                  if (!a.isRecycled && a !== src?.second) a.recycle()
                 }
+                pair = null
               }
             }
           }
-          DisposableEffect(Unit) {
-            onDispose { eraseBufHolder.release() }
-          }
-          val eraseComposite = remember(isErasing, eraseSplit, selected, liveErasePts, liveEraseNormWidth, doc, vm.assetsDir) {
+          val eraseSplitHalf by produceState<Pair<Bitmap, Bitmap>?>(
+            initialValue = null,
+            eraseSplit
+          ) {
             val split = eraseSplit
+            if (split == null) {
+              value = null
+              return@produceState
+            }
+            val scaled = withContext(Dispatchers.Default) {
+              val hw = (split.first.width / 2).coerceAtLeast(1)
+              val hh = (split.first.height / 2).coerceAtLeast(1)
+              val b = Bitmap.createScaledBitmap(split.first, hw, hh, true)
+              val a = Bitmap.createScaledBitmap(split.second, hw, hh, true)
+              b to a
+            }
+            eraseSplitHalfHolder.release(split)
+            eraseSplitHalfHolder.pair = scaled
+            value = scaled
+          }
+          class EraseBufRing {
+            var index = 0
+            val bufs = arrayOfNulls<Bitmap>(3)
+            fun release() {
+              for (i in bufs.indices) {
+                bufs[i]?.let { if (!it.isRecycled) it.recycle() }
+                bufs[i] = null
+              }
+            }
+          }
+          val eraseBufHolder = remember { EraseBufRing() }
+          val eraseHalfBufHolder = remember { EraseBufRing() }
+          DisposableEffect(Unit) {
+            onDispose {
+              eraseBufHolder.release()
+              eraseHalfBufHolder.release()
+              eraseSplitHalfHolder.release()
+            }
+          }
+          val eraseComposite = remember(
+            isErasing,
+            isEraseDragging,
+            eraseDragTick,
+            eraseSplit,
+            eraseSplitHalf,
+            selected,
+            liveEraseNormWidth,
+            doc,
+            vm.assetsDir,
+            eraseFinalizedLayer,
+            eraseFinalizedComposite
+          ) {
             val layer = selected
-            if (!isErasing || split == null || layer == null || layer.kind != LayerKind.IMAGE) {
+            if (!isErasing || layer == null || layer.kind != LayerKind.IMAGE) {
               null
+            } else if (isEraseDragging) {
+              val split = eraseSplitHalf ?: eraseSplit
+              if (split == null) {
+                null
+              } else {
+                val extra = if (liveErasePendingPts.isNotEmpty()) {
+                  studio.noorcut.app.core.model.EraseStroke(
+                    points = liveErasePendingPts.toList(),
+                    width = liveEraseNormWidth
+                  )
+                } else null
+                val holder = if (eraseSplitHalf != null) eraseHalfBufHolder else eraseBufHolder
+                val nextIdx = (holder.index + 1) % holder.bufs.size
+                holder.index = nextIdx
+                val out = DocRenderer.renderEraseComposite(
+                  doc = doc,
+                  layer = layer,
+                  extraStroke = extra,
+                  below = split.first,
+                  above = split.second,
+                  assetsDir = vm.assetsDir,
+                  recycleInto = holder.bufs[nextIdx]
+                )
+                holder.bufs[nextIdx] = out
+                out
+              }
             } else {
-              val extra = if (liveErasePts.isNotEmpty()) {
-                studio.noorcut.app.core.model.EraseStroke(points = liveErasePts, width = liveEraseNormWidth)
-              } else null
-              val nextIdx = (eraseBufHolder.index + 1) % eraseBufHolder.bufs.size
-              eraseBufHolder.index = nextIdx
-              val out = DocRenderer.renderEraseComposite(
-                doc = doc,
-                layer = layer,
-                extraStroke = extra,
-                below = split.first,
-                above = split.second,
-                assetsDir = vm.assetsDir,
-                recycleInto = eraseBufHolder.bufs[nextIdx]
-              )
-              eraseBufHolder.bufs[nextIdx] = out
-              out
+              val finalized = eraseFinalizedComposite
+              val finalizedLayer = eraseFinalizedLayer
+              if (finalized != null && !finalized.isRecycled && finalizedLayer != null &&
+                finalizedLayer.id == layer.id &&
+                finalizedLayer.image?.eraseStrokes == layer.image?.eraseStrokes &&
+                finalizedLayer.transform == layer.transform &&
+                finalizedLayer.opacity == layer.opacity &&
+                finalizedLayer.visible == layer.visible
+              ) {
+                finalized
+              } else {
+                val split = eraseSplit
+                if (split == null) {
+                  null
+                } else {
+                  val nextIdx = (eraseBufHolder.index + 1) % eraseBufHolder.bufs.size
+                  eraseBufHolder.index = nextIdx
+                  val out = DocRenderer.renderEraseComposite(
+                    doc = doc,
+                    layer = layer,
+                    extraStroke = null,
+                    below = split.first,
+                    above = split.second,
+                    assetsDir = vm.assetsDir,
+                    recycleInto = eraseBufHolder.bufs[nextIdx]
+                  )
+                  eraseBufHolder.bufs[nextIdx] = out
+                  out
+                }
+              }
             }
           }
           val displayPreview = if (isErasing && eraseComposite != null) eraseComposite else preview
@@ -575,29 +687,65 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                       )
                     }
                     val normWidth = eraseWidth / (sc * bw)
+                    val strokeWidth = normWidth.coerceIn(0.002f, 2f)
                     val screenPts = mutableListOf(down.position)
-                    val uvPts = mutableListOf(toLayerUv(down.position))
-                    liveEraseNormWidth = normWidth
-                    liveErasePts = uvPts.toList()
+                    val initialPt = toLayerUv(down.position)
+                    val uvPts = mutableListOf(initialPt)
+                    liveEraseNormWidth = strokeWidth
+                    liveErasePendingPts.clear()
+                    liveErasePendingPts.add(initialPt)
+                    liveErasePendingDirty = false
+                    isEraseDragging = true
                     liveEraseCursor = down.position
                     down.consume()
-                    while (true) {
-                      val ev = awaitPointerEvent()
-                      val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                      if (!ch.pressed) break
-                      val last = screenPts.last()
-                      if ((ch.position - last).getDistance() >= 2.5f) {
-                        screenPts.add(ch.position)
-                        uvPts.add(toLayerUv(ch.position))
-                        liveErasePts = uvPts.toList()
+                    var lifted = false
+                    try {
+                      while (true) {
+                        val ev = awaitPointerEvent()
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!ch.pressed) break
+                        val last = screenPts.last()
+                        if ((ch.position - last).getDistance() >= 2.5f) {
+                          screenPts.add(ch.position)
+                          val pt = toLayerUv(ch.position)
+                          uvPts.add(pt)
+                          liveErasePendingPts.add(pt)
+                          liveErasePendingDirty = true
+                        }
+                        liveEraseCursor = ch.position
+                        ch.consume()
                       }
-                      liveEraseCursor = ch.position
-                      ch.consume()
+                      lifted = true
+                      val finalPts = uvPts.toList()
+                      liveErasePendingDirty = false
+                      liveErasePendingPts.clear()
+                      liveEraseCursor = null
+                      val curDoc = vm.state.value.doc
+                      val curLayer = curDoc.layers.firstOrNull { it.id == target.id && it.kind == LayerKind.IMAGE }
+                      val curImg = curLayer?.image
+                      val fullSplit = latestEraseSplit
+                      if (curLayer != null && curImg != null && fullSplit != null && finalPts.isNotEmpty()) {
+                        val stroke = studio.noorcut.app.core.model.EraseStroke(points = finalPts, width = strokeWidth)
+                        val nextIdx = (eraseBufHolder.index + 1) % eraseBufHolder.bufs.size
+                        eraseBufHolder.index = nextIdx
+                        val fullOut = DocRenderer.renderEraseComposite(
+                          doc = curDoc,
+                          layer = curLayer,
+                          extraStroke = stroke,
+                          below = fullSplit.first,
+                          above = fullSplit.second,
+                          assetsDir = vm.assetsDir,
+                          recycleInto = eraseBufHolder.bufs[nextIdx]
+                        )
+                        eraseBufHolder.bufs[nextIdx] = fullOut
+                        eraseFinalizedLayer = curLayer.copy(image = curImg.copy(eraseStrokes = curImg.eraseStrokes + stroke))
+                        eraseFinalizedComposite = fullOut
+                      }
+                      isEraseDragging = false
+                      vm.addEraseStroke(target.id, finalPts, normWidth)
+                    } finally {
+                      if (!lifted) clearLiveErase()
                     }
-                    val finalPts = uvPts.toList()
-                    liveErasePts = emptyList()
-                    liveEraseCursor = null
-                    vm.addEraseStroke(target.id, finalPts, normWidth)
                     return@awaitEachGesture
                   }
                   val d0 = vm.state.value.doc
@@ -1114,8 +1262,9 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
             if (activeTool == "erase") {
               activeTool = ""
               openSlot = ""
-              liveErasePts = emptyList()
-              liveEraseCursor = null
+              clearLiveErase()
+              eraseFinalizedLayer = null
+              eraseFinalizedComposite = null
             } else if (activeTool.isNotEmpty()) activeTool = ""
             else vm.select(null)
           },
@@ -1134,8 +1283,9 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           onExitErase = {
             activeTool = ""
             openSlot = ""
-            liveErasePts = emptyList()
-            liveEraseCursor = null
+            clearLiveErase()
+            eraseFinalizedLayer = null
+            eraseFinalizedComposite = null
           },
           onRestoreErase = { selected?.let { vm.clearEraseMask(it.id) } },
           layersMaxHeight = clampedLayersHeightDp.dp,
@@ -1253,14 +1403,16 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
         activeTool = if (turningOn) "erase" else ""
         openSlot = if (turningOn) "obj:مسح" else ""
         if (!turningOn) {
-          liveErasePts = emptyList()
-          liveEraseCursor = null
+          clearLiveErase()
+          eraseFinalizedLayer = null
+          eraseFinalizedComposite = null
         }
       } else {
         openSlot = if (openSlot == key) "" else key
         if (key == "obj:خطوط") activeTool = "fonts" else if (key.startsWith("obj:")) activeTool = ""
-        liveErasePts = emptyList()
-        liveEraseCursor = null
+        clearLiveErase()
+        eraseFinalizedLayer = null
+        eraseFinalizedComposite = null
       }
       if (key == "crop") {
         vm.select(null)
