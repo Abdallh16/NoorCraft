@@ -113,6 +113,12 @@ data class ShapeProps(
 )
 
 @Serializable
+data class EraseStroke(
+  val points: List<DrawPoint> = emptyList(),
+  val width: Float = 0.08f
+)
+
+@Serializable
 data class ImageProps(
   val assetId: String = "",
   val width: Int = 0,
@@ -124,7 +130,8 @@ data class ImageProps(
   val grayscale: Float = 0f,    // 0 .. 1
   val sepia: Float = 0f,        // 0 .. 1
   val warmth: Float = 0f,       // -1 (cool) .. 1 (warm)
-  val fade: Float = 0f          // 0 .. 1, lifts the blacks like a print
+  val fade: Float = 0f,         // 0 .. 1, lifts the blacks like a print
+  val eraseStrokes: List<EraseStroke> = emptyList()
 )
 
 @Serializable

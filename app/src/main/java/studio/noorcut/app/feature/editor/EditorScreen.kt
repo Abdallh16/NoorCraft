@@ -165,6 +165,7 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
   } else Teal
 
   var activeTool by remember { mutableStateOf("") }
+  var openSlot by remember { mutableStateOf("") }
   var cropRect by remember { mutableStateOf<android.graphics.RectF?>(null) }
   // crop runs on its own screen, so nothing in the editor competes for the gesture
   var cropScreen by remember { mutableStateOf(false) }
@@ -202,6 +203,20 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
   var drawWidth by remember { mutableStateOf(12f) }
   var liveStroke by remember { mutableStateOf<List<Offset>>(emptyList()) }
   val isDrawing = activeTool == "draw"
+
+  var eraseWidth by remember { mutableStateOf(48f) }
+  var liveErasePts by remember { mutableStateOf<List<studio.noorcut.app.core.model.DrawPoint>>(emptyList()) }
+  var liveEraseNormWidth by remember { mutableStateOf(0.08f) }
+  var liveEraseCursor by remember { mutableStateOf<Offset?>(null) }
+  val isErasing = activeTool == "erase" && selected?.kind == LayerKind.IMAGE
+  LaunchedEffect(activeTool, selected?.id, selected?.kind) {
+    if (activeTool == "erase" && (selected == null || selected.kind != LayerKind.IMAGE)) {
+      activeTool = ""
+      liveErasePts = emptyList()
+      liveEraseCursor = null
+      if (openSlot == "obj:مسح") openSlot = ""
+    }
+  }
 
   val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
     if (uri != null) vm.addImage(uri)
@@ -274,7 +289,12 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
   }
 
   androidx.activity.compose.BackHandler(enabled = true) {
-    if (sheetOpen) {
+    if (activeTool == "erase") {
+      activeTool = ""
+      openSlot = ""
+      liveErasePts = emptyList()
+      liveEraseCursor = null
+    } else if (sheetOpen) {
       activeTool = ""
       vm.select(null)
     } else {
@@ -379,7 +399,75 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
               DocRenderer.render(base, previewWidth, vm.assetsDir)
             }
           }
-          preview?.let {
+          val eraseTargetId = if (isErasing) selected?.id else null
+          val eraseOrderKey = remember(doc.layers, eraseTargetId) {
+            if (eraseTargetId == null) null
+            else doc.layers.indexOfFirst { it.id == eraseTargetId } to doc.layers.filterNot { it.id == eraseTargetId }
+          }
+          val eraseSplit by produceState<Pair<Bitmap, Bitmap>?>(
+            initialValue = null,
+            eraseTargetId,
+            eraseOrderKey,
+            doc.width,
+            doc.height,
+            doc.background,
+            doc.background2,
+            doc.backgroundAngle,
+            previewWidth,
+            vm.assetsDir
+          ) {
+            val id = eraseTargetId
+            if (id == null) {
+              value = null
+              return@produceState
+            }
+            value = withContext(Dispatchers.Default) {
+              val below = DocRenderer.renderBelowLayer(doc, id, previewWidth, vm.assetsDir)
+              val above = DocRenderer.renderAboveLayer(doc, id, previewWidth, vm.assetsDir)
+              below to above
+            }
+          }
+          val eraseBufHolder = remember {
+            object {
+              var index = 0
+              val bufs = arrayOfNulls<Bitmap>(3)
+              fun release() {
+                for (i in bufs.indices) {
+                  bufs[i]?.let { if (!it.isRecycled) it.recycle() }
+                  bufs[i] = null
+                }
+              }
+            }
+          }
+          DisposableEffect(Unit) {
+            onDispose { eraseBufHolder.release() }
+          }
+          val eraseComposite = remember(isErasing, eraseSplit, selected, liveErasePts, liveEraseNormWidth, doc, vm.assetsDir) {
+            val split = eraseSplit
+            val layer = selected
+            if (!isErasing || split == null || layer == null || layer.kind != LayerKind.IMAGE) {
+              null
+            } else {
+              val extra = if (liveErasePts.isNotEmpty()) {
+                studio.noorcut.app.core.model.EraseStroke(points = liveErasePts, width = liveEraseNormWidth)
+              } else null
+              val nextIdx = (eraseBufHolder.index + 1) % eraseBufHolder.bufs.size
+              eraseBufHolder.index = nextIdx
+              val out = DocRenderer.renderEraseComposite(
+                doc = doc,
+                layer = layer,
+                extraStroke = extra,
+                below = split.first,
+                above = split.second,
+                assetsDir = vm.assetsDir,
+                recycleInto = eraseBufHolder.bufs[nextIdx]
+              )
+              eraseBufHolder.bufs[nextIdx] = out
+              out
+            }
+          }
+          val displayPreview = if (isErasing && eraseComposite != null) eraseComposite else preview
+          displayPreview?.let {
             Image(bitmap = it.asImageBitmap(), contentDescription = null,
               modifier = Modifier.fillMaxSize().onGloballyPositioned { imgRect = it.boundsInRoot() },
               // FillBounds, not Fit: the preview bitmap is rendered at exactly the doc's aspect, so
@@ -394,7 +482,7 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
             Modifier
               .matchParentSize()
               .onGloballyPositioned { touchRect = it.boundsInRoot() }
-              .pointerInput(doc.id, isDrawing, drawColor, drawWidth) {
+              .pointerInput(doc.id, isDrawing, drawColor, drawWidth, isErasing, eraseWidth) {
                 val slop = viewConfiguration.touchSlop
                 awaitEachGesture {
                   val down = awaitFirstDown(requireUnconsumed = false)
@@ -428,6 +516,64 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                     }
                     liveStroke = emptyList()
                     vm.addDrawingStroke(docPts, drawColor, drawWidth)
+                    return@awaitEachGesture
+                  }
+                  if (isErasing) {
+                    val d0 = vm.state.value.doc
+                    val selId = vm.state.value.selectedId
+                    val target = d0.layers.firstOrNull { it.id == selId && it.kind == LayerKind.IMAGE }
+                    if (target == null || target.locked) {
+                      return@awaitEachGesture
+                    }
+                    val b = DocRenderer.boundsOf(d0, target)
+                    val bw = b.width().coerceAtLeast(1f)
+                    val bh = b.height().coerceAtLeast(1f)
+                    val cx = b.centerX() + target.transform.x
+                    val cy = b.centerY() + target.transform.y
+                    val rad = -Math.toRadians(target.transform.rotation.toDouble())
+                    val cosA = kotlin.math.cos(rad).toFloat()
+                    val sinA = kotlin.math.sin(rad).toFloat()
+                    val fx = if (target.transform.flipX) -1f else 1f
+                    val fy = if (target.transform.flipY) -1f else 1f
+                    val sc = target.transform.scale.coerceAtLeast(0.01f)
+                    fun toLayerUv(pos: Offset): studio.noorcut.app.core.model.DrawPoint {
+                      val docX = (pos.x - ox) / k
+                      val docY = (pos.y - oy) / k
+                      val dx = docX - cx
+                      val dy = docY - cy
+                      val rx = dx * cosA - dy * sinA
+                      val ry = dx * sinA + dy * cosA
+                      val localX = rx / (sc * fx)
+                      val localY = ry / (sc * fy)
+                      return studio.noorcut.app.core.model.DrawPoint(
+                        x = localX / bw + 0.5f,
+                        y = localY / bh + 0.5f
+                      )
+                    }
+                    val normWidth = eraseWidth / (sc * bw)
+                    val screenPts = mutableListOf(down.position)
+                    val uvPts = mutableListOf(toLayerUv(down.position))
+                    liveEraseNormWidth = normWidth
+                    liveErasePts = uvPts.toList()
+                    liveEraseCursor = down.position
+                    down.consume()
+                    while (true) {
+                      val ev = awaitPointerEvent()
+                      val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                      if (!ch.pressed) break
+                      val last = screenPts.last()
+                      if ((ch.position - last).getDistance() >= 2.5f) {
+                        screenPts.add(ch.position)
+                        uvPts.add(toLayerUv(ch.position))
+                        liveErasePts = uvPts.toList()
+                      }
+                      liveEraseCursor = ch.position
+                      ch.consume()
+                    }
+                    val finalPts = uvPts.toList()
+                    liveErasePts = emptyList()
+                    liveEraseCursor = null
+                    vm.addEraseStroke(target.id, finalPts, normWidth)
                     return@awaitEachGesture
                   }
                   val d0 = vm.state.value.doc
@@ -593,7 +739,7 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           } ?: 0f
           val dockPill = selected != null && selMinSideDp < 64f && selTopDp < 60f
 
-          if (selected != null) {
+          if (selected != null && !isErasing) {
             // the pill appears only with a selection: X closes it, the rest are the transform verbs
             Surface(
               color = Color(0xFF2A2A2A),
@@ -663,15 +809,18 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
             }
           }
 
-          if (selected != null && selected.kind != LayerKind.BACKGROUND) {
+          if (selected != null && selected.kind != LayerKind.BACKGROUND && !isErasing) {
+            val frameFontsVersion = DocRenderer.fontsVersion
             // logged on every selection change so a "the frame is wrong" report can be answered
             // from the device log without another round trip
-            LaunchedEffect(selected.id, doc.layers.size) {
+            LaunchedEffect(selected.id, doc.layers.size, frameFontsVersion) {
               val ib = DocRenderer.inkBoundsOf(doc, selected)
               val fb = vm.selectionBounds()
               android.util.Log.i("NoorCraft", "sel ${selected.id} kind=${selected.kind} ink=$ib frame=$fb doc=${doc.width}x${doc.height}")
             }
             Canvas(Modifier.matchParentSize().onGloballyPositioned { overlayRect = it.boundsInRoot() }) {
+              // Ensure the canvas redraws once fonts finish loading and real ink bounds update.
+              @Suppress("UNUSED_EXPRESSION") frameFontsVersion
               // the frame is drawn in the same space as the poster: the poster's rect, moved into
               // this canvas's own origin. Using the touch box put the handles beside the word.
               val k = if (imgRect.width > 0f) imgRect.width / doc.width.toFloat() else size.width / doc.width.toFloat()
@@ -683,15 +832,35 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                 tapAtNanos = 0L
               }
               val sc = dragZoom
-              val cx = b.centerX() * k + oxo + dragPan.x
-              val cy = b.centerY() * k + oyo + dragPan.y
-              val hw = b.width() * sc / 2f * k
-              val hh = b.height() * sc / 2f * k
-              // The layer is marked by handles floating on its box; nothing is drawn on its edges.
-              // Four dark corner squares carry the only bright marks: X deletes, both diagonal
-              // arrows scale, the circular arrow rotates. Four dark bars at the edge midpoints
-              // stay quiet, so the eye reads four buttons and not a Christmas tree.
-              // a handle that covers the artwork is worse than no handle: shrink with the object
+              val singleText = selected.kind == LayerKind.TEXT && vm.memberIds().size == 1
+              val baseBox = if (singleText) DocRenderer.boundsOf(doc, selected) else null
+              val inkBox = if (singleText) DocRenderer.inkBoundsOf(doc, selected) else null
+              val pivotX: Float
+              val pivotY: Float
+              val cx: Float
+              val cy: Float
+              val hw: Float
+              val hh: Float
+              if (singleText && baseBox != null && inkBox != null) {
+                val fxSign = if (selected.transform.flipX) -1f else 1f
+                val fySign = if (selected.transform.flipY) -1f else 1f
+                val layerScale = selected.transform.scale * sc
+                pivotX = (baseBox.centerX() + selected.transform.x) * k + oxo + dragPan.x
+                pivotY = (baseBox.centerY() + selected.transform.y) * k + oyo + dragPan.y
+                cx = pivotX + (inkBox.centerX() - baseBox.centerX()) * layerScale * fxSign * k
+                cy = pivotY + (inkBox.centerY() - baseBox.centerY()) * layerScale * fySign * k
+                hw = inkBox.width() * layerScale / 2f * k
+                hh = inkBox.height() * layerScale / 2f * k
+              } else {
+                cx = b.centerX() * k + oxo + dragPan.x
+                cy = b.centerY() * k + oyo + dragPan.y
+                pivotX = cx
+                pivotY = cy
+                hw = b.width() * sc / 2f * k
+                hh = b.height() * sc / 2f * k
+              }
+              // Four dark corner squares parked outside the real ink bounds, joined by thin
+              // connecting lines — no filled/shaded rectangle and no edge-midpoint bars.
               val objMin = minOf(hw, hh) * 2f
               val handleDp = when {
                 objMin < 44.dp.toPx() -> 14f
@@ -699,18 +868,7 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                 else -> 25f
               }
               val hs = handleDp.dp.toPx() / 2f
-              // a small object gets no corner squares at all: a thin outline and two handles
-              // parked outside it, so the selection never sits on the artwork
-              // small means small in both directions: a wide paragraph is short in one axis
-              // only, and it still needs its four corners
-              // always four corner handles: a thin outline around a small word is the rectangle
-              // he kept calling out, so the small-object path draws the same four corners, just smaller
-              val tiny = false
-              // corner squares are parked outside the ink by half a handle plus 2dp: a handle
-              // that covers a letter is worse than no handle at all
-              val out = if (tiny) hs + 12.dp.toPx() else hs + 2.dp.toPx()
-              val bw = handleDp.dp.toPx() / 2f
-              val bt = (handleDp * 0.28f).dp.toPx() / 2f
+              val out = hs + 2.dp.toPx()
               val handleFill = Color(0xFF2A2A2A)
               val corner = androidx.compose.ui.geometry.CornerRadius(3.dp.toPx())
               fun glyphAt(x: Float, y: Float, kind: String) {
@@ -756,28 +914,21 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                 drawRoundRect(ring, topLeft = Offset(x - hs, y - hs), size = Size(hs * 2f, hs * 2f), cornerRadius = corner, style = Stroke(width = ringW))
                 glyphAt(x, y, kind)
               }
-              fun barAt(x: Float, y: Float, vertical: Boolean) {
-                val w = if (vertical) bt * 2f else bw * 2f
-                val h = if (vertical) bw * 2f else bt * 2f
-                drawRoundRect(handleFill, topLeft = Offset(x - w / 2f, y - h / 2f), size = Size(w, h), cornerRadius = corner)
-                drawRoundRect(ring, topLeft = Offset(x - w / 2f, y - h / 2f), size = Size(w, h), cornerRadius = corner, style = Stroke(width = ringW))
-              }
               val selRot = selected.transform.rotation + (if (dragId == selected.id) dragRot else 0f)
-              withTransform({ rotate(selRot, Offset(cx, cy)) }) {
-                if (tiny) {
-                  drawRoundRect(Color.White.copy(alpha = 0.9f), topLeft = Offset(cx - hw, cy - hh), size = Size(hw * 2f, hh * 2f), cornerRadius = corner, style = Stroke(width = 2.6f))
-                  drawRoundRect(accent, topLeft = Offset(cx - hw, cy - hh), size = Size(hw * 2f, hh * 2f), cornerRadius = corner, style = Stroke(width = 1.dp.toPx()))
-                  squareAt(cx - hw - out, cy + hh + out, "scale")
-                  squareAt(cx + hw + out, cy + hh + out, "rotate")
-                } else {
-                  squareAt(cx - hw - out, cy - hh - out, "scale")
-                  squareAt(cx + hw + out, cy - hh - out, "scale")
-                  squareAt(cx - hw - out, cy + hh + out, "scale")
-                  squareAt(cx + hw + out, cy + hh + out, "rotate")
-                }
+              val fx = hw + out
+              val fy = hh + out
+              withTransform({ rotate(selRot, Offset(pivotX, pivotY)) }) {
+                drawRect(
+                  color = accent,
+                  topLeft = Offset(cx - fx, cy - fy),
+                  size = Size(fx * 2f, fy * 2f),
+                  style = Stroke(width = 1.dp.toPx())
+                )
+                squareAt(cx - fx, cy - fy, "scale")
+                squareAt(cx + fx, cy - fy, "scale")
+                squareAt(cx - fx, cy + fy, "scale")
+                squareAt(cx + fx, cy + fy, "rotate")
               }
-              // Four corner handles, nothing on the edges: an outline across the top and bottom
-              // is what made the selection read as a rectangle drawn over his poster.
               // the object is exactly centred: say so with a full-length guide, not just a drag hint
               if (kotlin.math.abs(cx - size.width / 2f) < 1.5f) {
                 drawLine(GuideColor, Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), strokeWidth = 1.8f)
@@ -813,6 +964,16 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                 path.lineTo(liveStroke.last().x, liveStroke.last().y)
                 drawPath(path, Color(drawColor), style = Stroke(width = strokePx, cap = StrokeCap.Round, join = androidx.compose.ui.graphics.StrokeJoin.Round))
               }
+            }
+          }
+
+          if (isErasing && liveEraseCursor != null) {
+            val cursor = liveEraseCursor ?: Offset.Zero
+            Canvas(Modifier.matchParentSize()) {
+              val k = if (imgRect.width > 0f) imgRect.width / doc.width.toFloat() else size.width / doc.width.toFloat()
+              val r = (eraseWidth * k / 2f).coerceAtLeast(4f)
+              drawCircle(Color.White, radius = r, center = cursor, style = Stroke(width = 2.5.dp.toPx()))
+              drawCircle(Teal, radius = r, center = cursor, style = Stroke(width = 1.2.dp.toPx()))
             }
           }
 
@@ -925,7 +1086,15 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           recents = recents,
           vm = vm,
           onColor = { pickColor(it) },
-          onClose = { if (activeTool.isNotEmpty()) activeTool = "" else vm.select(null) },
+          onClose = {
+            if (activeTool == "erase") {
+              activeTool = ""
+              openSlot = ""
+              liveErasePts = emptyList()
+              liveEraseCursor = null
+            } else if (activeTool.isNotEmpty()) activeTool = ""
+            else vm.select(null)
+          },
           onPickImage = { pickImage.launch("image/*") },
           onPickBackground = { pickBackground.launch("image/*") },
           onPickShapeImage = { pickShapeImage.launch("image/*") },
@@ -936,6 +1105,15 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           drawWidth = drawWidth,
           onDrawColor = { drawColor = it; pickColor(it) },
           onDrawWidth = { drawWidth = it },
+          eraseWidth = eraseWidth,
+          onEraseWidth = { eraseWidth = it },
+          onExitErase = {
+            activeTool = ""
+            openSlot = ""
+            liveErasePts = emptyList()
+            liveEraseCursor = null
+          },
+          onRestoreErase = { selected?.let { vm.clearEraseMask(it.id) } },
           onApplyCrop = {
             val r = cropRect
             // an untouched frame is not a crop: applying it would only add an undo step
@@ -951,7 +1129,6 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
 
     // The rail leads with adding, then shows the selected object's tools and only those.
     // Export keeps the last slot in every state.
-    var openSlot by remember { mutableStateOf("") }
     // when the rail switches to the selected object's tools, the old slot's strip must go
     androidx.compose.runtime.LaunchedEffect(selected?.id) { openSlot = "" }
     val slots = mutableListOf(RailSlot("add", "إضافة", Icons.Filled.Add))
@@ -1020,6 +1197,7 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
         SubChip("ترتيب", true) { activeTool = "layers"; openSlot = "" }
       )
       "export" -> listOf(SubChip("PNG", true) { showExport = true }, SubChip("JPG", true) { showExport = true })
+      "obj:مسح" -> emptyList()
       else -> if (openSlot.startsWith("obj:") && selected != null) {
         listOf(
           SubChip("تدوير ٩٠", true) { vm.setRotation((selected.transform.rotation + 90f) % 360f) },
@@ -1033,8 +1211,20 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
       } else emptyList()
     }
     EditorRail(slots, openSlot, chips, onSlot = { key ->
-      openSlot = if (openSlot == key) "" else key
-      if (key == "obj:خطوط") activeTool = "fonts" else if (key.startsWith("obj:")) activeTool = ""
+      if (key == "obj:مسح" && selected?.kind == LayerKind.IMAGE) {
+        val turningOn = activeTool != "erase"
+        activeTool = if (turningOn) "erase" else ""
+        openSlot = if (turningOn) "obj:مسح" else ""
+        if (!turningOn) {
+          liveErasePts = emptyList()
+          liveEraseCursor = null
+        }
+      } else {
+        openSlot = if (openSlot == key) "" else key
+        if (key == "obj:خطوط") activeTool = "fonts" else if (key.startsWith("obj:")) activeTool = ""
+        liveErasePts = emptyList()
+        liveEraseCursor = null
+      }
       if (key == "crop") {
         vm.select(null)
         activeTool = ""
@@ -1325,10 +1515,14 @@ private fun EditorSheet(
   drawWidth: Float = 12f,
   onDrawColor: (Int) -> Unit = {},
   onDrawWidth: (Float) -> Unit = {},
+  eraseWidth: Float = 48f,
+  onEraseWidth: (Float) -> Unit = {},
+  onExitErase: () -> Unit = {},
+  onRestoreErase: () -> Unit = {},
   onApplyCrop: () -> Unit = {},
   visible: Boolean = true
 ) {
-  val sheetH = if (!visible) 0.dp else if (tool == "layers") LayersSheetHeight else if (tool == "draw") 176.dp else SheetHeight
+  val sheetH = if (!visible) 0.dp else if (tool == "layers") LayersSheetHeight else if (tool == "draw") 176.dp else if (tool == "erase") 200.dp else SheetHeight
   Surface(
     modifier = modifier.fillMaxWidth().height(sheetH),
     color = MaterialTheme.colorScheme.surface,
@@ -1348,6 +1542,7 @@ private fun EditorSheet(
             tool == "crop" -> "قص"
             tool == "fonts" -> "الخطوط"
             tool == "draw" -> t.drawFree
+            tool == "erase" -> t.erase
             tool == "layers" -> t.layers
             tool == "background" -> t.background
             tool == "elements" -> "العناصر"
@@ -1390,6 +1585,61 @@ private fun EditorSheet(
             }
             Spacer(Modifier.height(6.dp))
             SliderRow(t.thickness, drawWidth, 2f..60f) { onDrawWidth(it) }
+          }
+          tool == "erase" -> {
+            val imgLocked = layer?.locked == true
+            val hasMask = layer?.image?.eraseStrokes?.isNotEmpty() == true
+            Text(
+              if (imgLocked) t.eraseLockedHint else t.eraseHint,
+              style = MaterialTheme.typography.labelSmall,
+              color = if (imgLocked) Color(0xFFB45309) else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+              Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Box(Modifier.weight(1f)) {
+                SliderRow(t.brush, eraseWidth, 12f..180f) { onEraseWidth(it) }
+              }
+              Spacer(Modifier.width(8.dp))
+              val dotDp = (eraseWidth / 6f).coerceIn(8f, 28f).dp
+              Box(
+                Modifier.size(32.dp),
+                contentAlignment = Alignment.Center
+              ) {
+                Box(
+                  Modifier
+                    .size(dotDp)
+                    .clip(CircleShape)
+                    .background(Teal.copy(alpha = 0.25f))
+                    .border(1.5.dp, Teal, CircleShape)
+                )
+              }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+              Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+              if (hasMask) {
+                OutlinedButton(
+                  onClick = onRestoreErase,
+                  enabled = !imgLocked,
+                  shape = RoundedCornerShape(50),
+                  modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                ) {
+                  Text(t.eraseRestore, maxLines = 1, fontSize = 12.sp)
+                }
+              }
+              Button(
+                onClick = onExitErase,
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+              ) {
+                Text(t.eraseExit, maxLines = 1, fontSize = 12.sp)
+              }
+            }
           }
           tool == "stickers" -> {
             EmojiStickers(onPick = { sym -> vm.addEmoji(sym); onClose() })

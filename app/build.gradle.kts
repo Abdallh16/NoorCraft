@@ -1,4 +1,3 @@
-import java.util.Properties
 plugins {
   id("com.android.application")
   id("org.jetbrains.kotlin.android")
@@ -20,32 +19,19 @@ android {
     ndk { abiFilters += (abisProp ?: listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")) }
   }
   signingConfigs {
-    // One key for NoorCraft, kept OUT of version control and never regenerated: every build
-    // installs over the last one, so the user's designs survive an update. The path comes from
-    // NOORCRAFT_KEYSTORE, else keystore.properties (both untracked), else ~/.noorcraft.
-    val ksProps = Properties().apply {
-      val f = rootProject.file("keystore.properties")
-      if (f.exists()) f.inputStream().use { load(it) }
-    }
-    val ksPath = System.getenv("NOORCRAFT_KEYSTORE")
-      ?: ksProps.getProperty("storeFile")
-      ?: "${System.getProperty("user.home")}/.noorcraft/noorcraft.jks"
-    val ksFile = file(ksPath)
-    create("noorcraft") {
-      if (ksFile.exists()) {
-        storeFile = ksFile
-        storePassword = System.getenv("NOORCRAFT_STORE_PASS") ?: ksProps.getProperty("storePassword") ?: "android"
-        keyAlias = System.getenv("NOORCRAFT_KEY_ALIAS") ?: ksProps.getProperty("keyAlias") ?: "androiddebugkey"
-        keyPassword = System.getenv("NOORCRAFT_KEY_PASS") ?: ksProps.getProperty("keyPassword") ?: "android"
-      }
+    create("debugConfig") {
+      storeFile = file("${rootDir}/debug.keystore")
+      storePassword = "android"
+      keyAlias = "androiddebugkey"
+      keyPassword = "android"
     }
   }
   buildTypes {
-    debug { signingConfig = signingConfigs.getByName("noorcraft") }
+    debug { signingConfig = signingConfigs.getByName("debugConfig") }
     release {
       isMinifyEnabled = true
       isShrinkResources = true
-      signingConfig = signingConfigs.getByName("noorcraft")
+      signingConfig = signingConfigs.getByName("debugConfig")
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
     }
@@ -53,11 +39,6 @@ android {
   compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
   kotlinOptions { jvmTarget = "17" }
   buildFeatures { compose = true }
-  flavorDimensions += "engine"
-  productFlavors {
-    create("full") { dimension = "engine" }
-    create("lite") { dimension = "engine" }
-  }
   packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
 }
 dependencies {
@@ -71,6 +52,6 @@ dependencies {
   implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
   implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
   implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
-  "fullImplementation"("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")
+  implementation("com.microsoft.onnxruntime:onnxruntime-android:1.17.1")
   debugImplementation("androidx.compose.ui:ui-tooling")
 }

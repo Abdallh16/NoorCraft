@@ -106,4 +106,10 @@ class T(val lang: Lang) {
   val blendOverlay = s("تراكب", "Overlay")
   val blendDarken = s("داكن", "Darken")
   val blendLighten = s("فاتح", "Lighten")
+  val erase = s("مسح", "Erase")
+  val brush = s("الفرشاة", "Brush")
+  val eraseHint = s("اسحب على الصورة لمسح الأجزاء المطلوبة", "Drag over the image to erase")
+  val eraseLockedHint = s("الطبقة مقفولة، افتح القفل للمسح", "Layer is locked, unlock to erase")
+  val eraseExit = s("إنهاء المسح", "Done erasing")
+  val eraseRestore = s("استعادة الصورة", "Restore image")
 }

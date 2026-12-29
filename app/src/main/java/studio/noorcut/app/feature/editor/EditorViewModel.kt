@@ -228,6 +228,36 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
     commit(doc.copy(layers = layers), _state.value.selectedId)
   }
 
+  /** Appends one continuous erase mask stroke to the target image layer as a single undo step. */
+  fun addEraseStroke(layerId: String, points: List<studio.noorcut.app.core.model.DrawPoint>, width: Float) {
+    if (points.isEmpty()) return
+    val doc = _state.value.doc
+    val target = doc.layers.firstOrNull { it.id == layerId } ?: return
+    if (target.kind != LayerKind.IMAGE || target.locked) return
+    val img = target.image ?: return
+    val stroke = studio.noorcut.app.core.model.EraseStroke(
+      points = points,
+      width = width.coerceIn(0.002f, 2f)
+    )
+    val layers = doc.layers.map {
+      if (it.id == layerId) it.copy(image = img.copy(eraseStrokes = img.eraseStrokes + stroke)) else it
+    }
+    commit(doc.copy(layers = layers), _state.value.selectedId)
+  }
+
+  /** Clears all erase strokes on the target image layer as a single undo step. */
+  fun clearEraseMask(layerId: String) {
+    val doc = _state.value.doc
+    val target = doc.layers.firstOrNull { it.id == layerId } ?: return
+    if (target.kind != LayerKind.IMAGE || target.locked) return
+    val img = target.image ?: return
+    if (img.eraseStrokes.isEmpty()) return
+    val layers = doc.layers.map {
+      if (it.id == layerId) it.copy(image = img.copy(eraseStrokes = emptyList())) else it
+    }
+    commit(doc.copy(layers = layers), _state.value.selectedId)
+  }
+
   /** Ready-made pieces from the element library: each one lands as a group, so it moves,
    *  scales and duplicates as a single object instead of three loose layers. */
   fun addGroupPreset(key: String) {

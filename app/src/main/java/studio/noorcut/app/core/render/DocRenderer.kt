@@ -23,6 +23,7 @@ import android.text.TextDirectionHeuristics
 import android.text.TextPaint
 import android.util.LruCache
 import studio.noorcut.app.core.model.Doc
+import studio.noorcut.app.core.model.EraseStroke
 import studio.noorcut.app.core.model.ImageProps
 import studio.noorcut.app.core.model.LayerKind
 import studio.noorcut.app.core.model.LayerModel
@@ -231,6 +232,78 @@ object DocRenderer {
       drawLayer(canvas, doc, layer, assetsDir)
     }
     canvas.restore()
+    return bmp
+  }
+
+  /** Renders the background and all visible layers strictly below [targetLayerId]. */
+  fun renderBelowLayer(doc: Doc, targetLayerId: String, targetWidth: Int, assetsDir: File): Bitmap {
+    val w = targetWidth.coerceIn(1, 8192)
+    val h = (w.toFloat() * doc.height.toFloat() / doc.width.toFloat()).toInt().coerceIn(1, 8192)
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val scale = w.toFloat() / doc.width.toFloat()
+    canvas.scale(scale, scale)
+    drawDocBackground(canvas, doc, transparent = false)
+    for (layer in doc.layers) {
+      if (layer.id == targetLayerId) break
+      if (!layer.visible) continue
+      drawLayer(canvas, doc, layer, assetsDir)
+    }
+    return bmp
+  }
+
+  /** Renders all visible layers strictly above [targetLayerId] on a transparent canvas. */
+  fun renderAboveLayer(doc: Doc, targetLayerId: String, targetWidth: Int, assetsDir: File): Bitmap {
+    val w = targetWidth.coerceIn(1, 8192)
+    val h = (w.toFloat() * doc.height.toFloat() / doc.width.toFloat()).toInt().coerceIn(1, 8192)
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val scale = w.toFloat() / doc.width.toFloat()
+    canvas.scale(scale, scale)
+    var found = false
+    for (layer in doc.layers) {
+      if (layer.id == targetLayerId) {
+        found = true
+        continue
+      }
+      if (!found || !layer.visible) continue
+      drawLayer(canvas, doc, layer, assetsDir)
+    }
+    return bmp
+  }
+
+  /** Composites cached below/above layers with [layer] and an optional in-progress erase stroke. */
+  fun renderEraseComposite(
+    doc: Doc,
+    layer: LayerModel,
+    extraStroke: EraseStroke?,
+    below: Bitmap,
+    above: Bitmap,
+    assetsDir: File,
+    recycleInto: Bitmap? = null
+  ): Bitmap {
+    val w = below.width
+    val h = below.height
+    val bmp = if (recycleInto != null && !recycleInto.isRecycled && recycleInto.width == w && recycleInto.height == h) {
+      recycleInto
+    } else {
+      Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    }
+    bmp.eraseColor(0)
+    val canvas = Canvas(bmp)
+    canvas.drawBitmap(below, 0f, 0f, null)
+    if (layer.visible) {
+      val scale = w.toFloat() / doc.width.toFloat()
+      val saved = canvas.save()
+      canvas.scale(scale, scale)
+      val img = layer.image
+      val effLayer = if (extraStroke != null && extraStroke.points.isNotEmpty() && img != null) {
+        layer.copy(image = img.copy(eraseStrokes = img.eraseStrokes + extraStroke))
+      } else layer
+      drawLayer(canvas, doc, effLayer, assetsDir)
+      canvas.restoreToCount(saved)
+    }
+    canvas.drawBitmap(above, 0f, 0f, null)
     return bmp
   }
 
@@ -445,12 +518,16 @@ object DocRenderer {
   private val boundsCache = java.util.IdentityHashMap<LayerModel, RectF>()
   private var boundsW = -1
   private var boundsH = -1
+  private var boundsFontsVersion = -1
 
   fun boundsOf(doc: Doc, layer: LayerModel): RectF {
-    if (doc.width != boundsW || doc.height != boundsH) {
+    val fv = fontsVersion
+    if (doc.width != boundsW || doc.height != boundsH || fv != boundsFontsVersion) {
       boundsCache.clear()
+      inkCache.clear()
       boundsW = doc.width
       boundsH = doc.height
+      boundsFontsVersion = fv
     }
     boundsCache[layer]?.let { return RectF(it) }
     val r = computeBounds(doc, layer)
@@ -491,34 +568,66 @@ object DocRenderer {
   }
 
   // The frame has to contain the ink, marks and all: a shadda at 94 with line height 1 rises
-  // above anything fontMetrics reports, so the only honest measurement is to paint the word and
-  // look at the pixels. Rasterised once per layer instance, then cached like boundsOf.
+  // above anything fontMetrics or layout.height reports, so rasterise the laid-out text into a
+  // generously padded bitmap and scan alpha pixels. Cached per layer instance and cleared when
+  // canvas size or fonts change.
   private val inkCache = java.util.IdentityHashMap<LayerModel, RectF>()
 
   fun inkBoundsOf(doc: Doc, layer: LayerModel): RectF {
     if (layer.kind != LayerKind.TEXT) return boundsOf(doc, layer)
-    if (doc.width != boundsW || doc.height != boundsH) {
-      inkCache.clear()
-      boundsW = doc.width
-      boundsH = doc.height
-    }
-    inkCache[layer]?.let { return RectF(it) }
     val b = boundsOf(doc, layer)
-    val layout = textLayout(doc, layer) ?: return b
-    if (layout.lineCount <= 0 || layout.width <= 0 || layout.height <= 0) return b
-    val w = layout.width
-    val h = layout.height
-    if (w.toLong() * h.toLong() > 4_000_000L) return paintedBoundsOf(doc, layer)
-    val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+    inkCache[layer]?.let { return RectF(it) }
+    val p = layer.text ?: return b
+    if (p.text.isEmpty()) return b
+
+    val isManual = p.justify || p.sizeGradient != 0f || p.leadGradient != 0f || p.leader != 0
+    val layout = if (isManual) null else textLayout(doc, layer)
+    if (!isManual && (layout == null || layout.lineCount <= 0 || layout.width <= 0 || layout.height <= 0)) {
+      return b
+    }
+
+    val maxSpanScale = p.spans.maxOfOrNull { it.size }?.takeIf { it > 1f } ?: 1f
+    val gradFactor = if (isManual) 1f + kotlin.math.abs(p.sizeGradient).coerceIn(0f, 0.8f) else 1f
+    val maxFontSize = (p.fontSize * maxSpanScale * gradFactor).coerceAtLeast(8f)
+    val strokePad = p.stroke.coerceAtLeast(0f)
+
+    val baseW = (layout?.width ?: (doc.width * p.boxWidth).toInt()).coerceAtLeast(1)
+    val baseH = (layout?.height ?: maxOf(b.height(), maxFontSize * 2.5f).toInt()).coerceAtLeast(1)
+    val padX = (maxFontSize * 0.8f + strokePad).toInt().coerceAtLeast(48)
+    val padTop = (maxFontSize * 1.4f + strokePad + if (isManual) baseH * 0.35f else 0f).toInt().coerceAtLeast(48)
+    val padBottom = (maxFontSize * 1.2f + strokePad + if (isManual) baseH * 0.35f else 0f).toInt().coerceAtLeast(48)
+
+    val rawW = (baseW + padX * 2).coerceAtLeast(1)
+    val rawH = (baseH + padTop + padBottom).coerceAtLeast(1)
+    val maxPixels = 2_000_000.0
+    val totalPixels = rawW.toDouble() * rawH.toDouble()
+    val scale = if (totalPixels > maxPixels) {
+      kotlin.math.sqrt(maxPixels / totalPixels).toFloat().coerceIn(0.1f, 1f)
+    } else 1f
+    val bmpW = (rawW * scale).toInt().coerceAtLeast(1)
+    val bmpH = (rawH * scale).toInt().coerceAtLeast(1)
+    val cxInBmp = rawW / 2f
+    val cyInBmp = padTop + baseH / 2f
+
+    // Measure actual glyph + diacritic + stroke ink (excluding scrim plates and shadow blur).
+    val measureLayer = layer.copy(text = p.copy(scrim = 0f, shadow = 0f))
+    val bmp = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
     try {
-      layout.draw(android.graphics.Canvas(bmp))
-      val px = IntArray(w * h)
-      bmp.getPixels(px, 0, w, 0, 0, w, h)
-      var l = Int.MAX_VALUE; var t = Int.MAX_VALUE; var r = -1; var bo = -1
-      for (y in 0 until h) {
-        val row = y * w
-        for (x in 0 until w) {
-          if (px[row + x] != 0) {
+      val canvas = Canvas(bmp)
+      canvas.scale(scale, scale)
+      canvas.translate(cxInBmp, cyInBmp)
+      drawTextLayer(canvas, doc, measureLayer, 255)
+
+      val px = IntArray(bmpW * bmpH)
+      bmp.getPixels(px, 0, bmpW, 0, 0, bmpW, bmpH)
+      var l = Int.MAX_VALUE
+      var t = Int.MAX_VALUE
+      var r = -1
+      var bo = -1
+      for (y in 0 until bmpH) {
+        val row = y * bmpW
+        for (x in 0 until bmpW) {
+          if ((px[row + x] ushr 24) != 0) {
             if (x < l) l = x
             if (x > r) r = x
             if (t == Int.MAX_VALUE) t = y
@@ -530,20 +639,22 @@ object DocRenderer {
         android.util.Log.i("NoorCraft", "ink ${layer.id} empty raster, falling back to layout box $b")
         return b
       }
-      val halfW = w / 2f
-      val halfH = h / 2f
-      val rect = RectF(b.centerX() + l - halfW, b.centerY() + t - halfH,
-                       b.centerX() + r + 1 - halfW, b.centerY() + bo + 1 - halfH)
+      val rect = RectF(
+        b.centerX() + (l / scale - cxInBmp),
+        b.centerY() + (t / scale - cyInBmp),
+        b.centerX() + ((r + 1) / scale - cxInBmp),
+        b.centerY() + ((bo + 1) / scale - cyInBmp)
+      )
       // a rect that is empty, non-finite or bigger than the page is a bug, not a frame: a bad
       // rect draws nothing and looks exactly like a dead tap, which is worse than a wrong frame
       val sane = rect.width() > 0f && rect.height() > 0f &&
         rect.left.isFinite() && rect.top.isFinite() && rect.right.isFinite() && rect.bottom.isFinite() &&
-        rect.width() <= doc.width * 2f && rect.height() <= doc.height * 2f
+        rect.width() <= doc.width * 3f && rect.height() <= doc.height * 3f
       if (!sane) {
         android.util.Log.i("NoorCraft", "ink ${layer.id} rejected raster rect $rect, using layout box $b")
         return b
       }
-      android.util.Log.i("NoorCraft", "ink ${layer.id} raster=$rect layout=$b")
+      android.util.Log.i("NoorCraft", "ink ${layer.id} raster=$rect layout=$b scale=$scale")
       if (inkCache.size > 256) inkCache.clear()
       inkCache[layer] = RectF(rect)
       return rect
@@ -1351,13 +1462,64 @@ object DocRenderer {
   }
 
   private fun drawImageLayer(canvas: Canvas, layer: LayerModel, w: Float, h: Float, assetsDir: File, alpha: Int) {
-    val assetId = layer.image?.assetId ?: return
+    val img = layer.image ?: return
+    val assetId = img.assetId
     if (assetId.isEmpty()) return
     val bmp = decodeSampled(File(assetsDir, assetId), w.toInt().coerceAtLeast(1)) ?: return
     val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply { this.alpha = alpha }
-    filterOf(layer.image)?.let { paint.colorFilter = ColorMatrixColorFilter(it) }
+    filterOf(img)?.let { paint.colorFilter = ColorMatrixColorFilter(it) }
     val dst = RectF(-w / 2f, -h / 2f, w / 2f, h / 2f)
+    val strokes = img.eraseStrokes
+    if (strokes.isEmpty()) {
+      canvas.drawBitmap(bmp, null, dst, paint)
+      return
+    }
+    val saved = canvas.saveLayer(dst, null)
     canvas.drawBitmap(bmp, null, dst, paint)
+    drawEraseStrokes(canvas, strokes, w, h)
+    canvas.restoreToCount(saved)
+  }
+
+  private fun drawEraseStrokes(canvas: Canvas, strokes: List<EraseStroke>, w: Float, h: Float) {
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+      color = 0xFF000000.toInt()
+      xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_OUT)
+      style = Paint.Style.STROKE
+      strokeCap = Paint.Cap.ROUND
+      strokeJoin = Paint.Join.ROUND
+    }
+    val path = Path()
+    for (s in strokes) {
+      val pts = s.points
+      if (pts.isEmpty()) continue
+      val strokeW = (s.width * w).coerceAtLeast(1f)
+      paint.strokeWidth = strokeW
+      if (pts.size == 1) {
+        val px = (pts[0].x - 0.5f) * w
+        val py = (pts[0].y - 0.5f) * h
+        paint.style = Paint.Style.FILL
+        canvas.drawCircle(px, py, strokeW / 2f, paint)
+        paint.style = Paint.Style.STROKE
+        continue
+      }
+      path.reset()
+      val x0 = (pts[0].x - 0.5f) * w
+      val y0 = (pts[0].y - 0.5f) * h
+      path.moveTo(x0, y0)
+      for (i in 1 until pts.size) {
+        val prevX = (pts[i - 1].x - 0.5f) * w
+        val prevY = (pts[i - 1].y - 0.5f) * h
+        val curX = (pts[i].x - 0.5f) * w
+        val curY = (pts[i].y - 0.5f) * h
+        val mx = (prevX + curX) / 2f
+        val my = (prevY + curY) / 2f
+        path.quadTo(prevX, prevY, mx, my)
+      }
+      val lastX = (pts.last().x - 0.5f) * w
+      val lastY = (pts.last().y - 0.5f) * h
+      path.lineTo(lastX, lastY)
+      canvas.drawPath(path, paint)
+    }
   }
 
   private fun decodeSampled(file: File, targetWidth: Int): Bitmap? {
