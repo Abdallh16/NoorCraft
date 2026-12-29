@@ -235,7 +235,13 @@ object DocRenderer {
   }
 
   /** Renders a single layer on its own, used to drag it live without re-rendering the document. */
-  fun renderLayerOnly(doc: Doc, layer: LayerModel, targetWidth: Int, assetsDir: File): Bitmap? {
+  /** A cropped layer preview plus the rect it was cropped to, in canvas units around the box centre. */
+  data class LayerPreview(val bitmap: Bitmap, val ink: RectF)
+
+  fun renderLayerOnly(doc: Doc, layer: LayerModel, targetWidth: Int, assetsDir: File): Bitmap? =
+    renderLayerPreview(doc, layer, targetWidth, assetsDir)?.bitmap
+
+  fun renderLayerPreview(doc: Doc, layer: LayerModel, targetWidth: Int, assetsDir: File): LayerPreview? {
     return try {
       if (layer.kind == LayerKind.BACKGROUND) return null
       val b = boundsOf(doc, layer)
@@ -256,12 +262,59 @@ object DocRenderer {
       }
       // crop to the ink: a wide text box scaled down to a 34dp chip shows nothing,
       // so the preview follows the glyphs instead of the empty box around them
-      val cropped = cropToInk(bmp)
+      val ink = inkRect(bmp)
+      val cropped = if (ink == null) bmp else Bitmap.createBitmap(bmp, ink.left, ink.top, ink.width(), ink.height())
       if (cropped !== bmp) bmp.recycle()
-      cropped
+      val rect = if (ink == null) {
+        RectF(b.left, b.top, b.right, b.bottom)
+      } else {
+        RectF(
+          b.left + ink.left / scale,
+          b.top + ink.top / scale,
+          b.left + ink.right / scale,
+          b.top + ink.bottom / scale
+        )
+      }
+      LayerPreview(cropped, rect)
     } catch (t: Throwable) {
       null
     }
+  }
+
+  /** The ink rectangle inside a layer bitmap, or null when the layer is empty or fills it. */
+  private fun inkRect(src: Bitmap): android.graphics.Rect? {
+    val w = src.width
+    val h = src.height
+    if (w < 3 || h < 3) return null
+    val px = IntArray(w * h)
+    src.getPixels(px, 0, w, 0, 0, w, h)
+    var minX = w
+    var minY = h
+    var maxX = -1
+    var maxY = -1
+    var y = 0
+    while (y < h) {
+      val row = y * w
+      var x = 0
+      while (x < w) {
+        if ((px[row + x] ushr 24) > 12) {
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+          if (y < minY) minY = y
+          if (y > maxY) maxY = y
+        }
+        x++
+      }
+      y++
+    }
+    if (maxX < 0) return null
+    val pad = 2
+    val l = (minX - pad).coerceAtLeast(0)
+    val t = (minY - pad).coerceAtLeast(0)
+    val r = (maxX + pad + 1).coerceAtMost(w)
+    val b = (maxY + pad + 1).coerceAtMost(h)
+    if (l == 0 && t == 0 && r == w && b == h) return null
+    return android.graphics.Rect(l, t, r, b)
   }
 
   private fun cropToInk(src: Bitmap): Bitmap {
@@ -404,6 +457,99 @@ object DocRenderer {
     if (boundsCache.size > 256) boundsCache.clear()
     boundsCache[layer] = RectF(r)
     return r
+  }
+
+  /**
+   * The box the glyphs actually paint, in doc space. The selection frame used to be the layout
+   * box, and Arabic marks (shadda, damma) sit above the line box, so the frame ended up beside
+   * the word instead of around it. This measures the drawn lines and the font's real ascent and
+   * descent, so the frame wraps the ink. Falls back to the layout box for everything but text.
+   */
+  fun paintedBoundsOf(doc: Doc, layer: LayerModel): RectF {
+    val b = boundsOf(doc, layer)
+    if (layer.kind != LayerKind.TEXT) return b
+    val layout = textLayout(doc, layer) ?: return b
+    if (layout.lineCount <= 0) return b
+    val fm = layout.paint.fontMetrics
+    val halfW = layout.width / 2f
+    val halfH = layout.height / 2f
+    var minL = Float.MAX_VALUE
+    var maxR = -Float.MAX_VALUE
+    var minTop = 0f
+    var maxBottom = layout.height.toFloat()
+    for (i in 0 until layout.lineCount) {
+      val baseline = layout.getLineBaseline(i).toFloat()
+      minL = minOf(minL, layout.getLineLeft(i))
+      maxR = maxOf(maxR, layout.getLineRight(i))
+      minTop = minOf(minTop, baseline + fm.top)
+      maxBottom = maxOf(maxBottom, baseline + fm.bottom)
+    }
+    if (minL > maxR) return b
+    val cx = b.centerX()
+    val cy = b.centerY()
+    return RectF(cx + minL - halfW, cy + minTop - halfH, cx + maxR - halfW, cy + maxBottom - halfH)
+  }
+
+  // The frame has to contain the ink, marks and all: a shadda at 94 with line height 1 rises
+  // above anything fontMetrics reports, so the only honest measurement is to paint the word and
+  // look at the pixels. Rasterised once per layer instance, then cached like boundsOf.
+  private val inkCache = java.util.IdentityHashMap<LayerModel, RectF>()
+
+  fun inkBoundsOf(doc: Doc, layer: LayerModel): RectF {
+    if (layer.kind != LayerKind.TEXT) return boundsOf(doc, layer)
+    if (doc.width != boundsW || doc.height != boundsH) {
+      inkCache.clear()
+      boundsW = doc.width
+      boundsH = doc.height
+    }
+    inkCache[layer]?.let { return RectF(it) }
+    val b = boundsOf(doc, layer)
+    val layout = textLayout(doc, layer) ?: return b
+    if (layout.lineCount <= 0 || layout.width <= 0 || layout.height <= 0) return b
+    val w = layout.width
+    val h = layout.height
+    if (w.toLong() * h.toLong() > 4_000_000L) return paintedBoundsOf(doc, layer)
+    val bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+    try {
+      layout.draw(android.graphics.Canvas(bmp))
+      val px = IntArray(w * h)
+      bmp.getPixels(px, 0, w, 0, 0, w, h)
+      var l = Int.MAX_VALUE; var t = Int.MAX_VALUE; var r = -1; var bo = -1
+      for (y in 0 until h) {
+        val row = y * w
+        for (x in 0 until w) {
+          if (px[row + x] != 0) {
+            if (x < l) l = x
+            if (x > r) r = x
+            if (t == Int.MAX_VALUE) t = y
+            bo = y
+          }
+        }
+      }
+      if (r < l || bo < t) {
+        android.util.Log.i("NoorCraft", "ink ${layer.id} empty raster, falling back to layout box $b")
+        return b
+      }
+      val halfW = w / 2f
+      val halfH = h / 2f
+      val rect = RectF(b.centerX() + l - halfW, b.centerY() + t - halfH,
+                       b.centerX() + r + 1 - halfW, b.centerY() + bo + 1 - halfH)
+      // a rect that is empty, non-finite or bigger than the page is a bug, not a frame: a bad
+      // rect draws nothing and looks exactly like a dead tap, which is worse than a wrong frame
+      val sane = rect.width() > 0f && rect.height() > 0f &&
+        rect.left.isFinite() && rect.top.isFinite() && rect.right.isFinite() && rect.bottom.isFinite() &&
+        rect.width() <= doc.width * 2f && rect.height() <= doc.height * 2f
+      if (!sane) {
+        android.util.Log.i("NoorCraft", "ink ${layer.id} rejected raster rect $rect, using layout box $b")
+        return b
+      }
+      android.util.Log.i("NoorCraft", "ink ${layer.id} raster=$rect layout=$b")
+      if (inkCache.size > 256) inkCache.clear()
+      inkCache[layer] = RectF(rect)
+      return rect
+    } finally {
+      bmp.recycle()
+    }
   }
 
   private fun computeBounds(doc: Doc, layer: LayerModel): RectF {
@@ -1269,7 +1415,24 @@ object DocRenderer {
       val ly = (dx * kotlin.math.sin(rad) + dy * kotlin.math.cos(rad)).toFloat()
       val hw = b.width() * layer.transform.scale / 2f
       val hh = b.height() * layer.transform.scale / 2f
+      if (layer.kind == LayerKind.TEXT) {
+        android.util.Log.i("NoorCraft", "hitTest pt=($x,$y) layer=${layer.id} c=($cx,$cy) half=($hw,$hh) local=($lx,$ly)")
+      }
       if (lx >= -hw && lx <= hw && ly >= -hh && ly <= hh) return layer
+      // text ink can sit outside the layout box (a justified block, marks above the ascent):
+      // a tap on what the eye can see must select the object, so the ink box counts too
+      if (layer.kind == LayerKind.TEXT) {
+        val ib = inkBoundsOf(doc, layer)
+        val icx = ib.centerX() + layer.transform.x
+        val icy = ib.centerY() + layer.transform.y
+        val idx = x - icx
+        val idy = y - icy
+        val ilx = (idx * kotlin.math.cos(rad) - idy * kotlin.math.sin(rad)).toFloat()
+        val ily = (idx * kotlin.math.sin(rad) + idy * kotlin.math.cos(rad)).toFloat()
+        val ihw = ib.width() * layer.transform.scale / 2f
+        val ihh = ib.height() * layer.transform.scale / 2f
+        if (ilx >= -ihw && ilx <= ihw && ily >= -ihh && ily <= ihh) return layer
+      }
     }
     return null
   }

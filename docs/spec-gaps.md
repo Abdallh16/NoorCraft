@@ -38,3 +38,50 @@ since the emulator became unusable, so treat the built column as unverified.
 - Template browser and asset packs: the elements library exists, templates do not. Spec 10.
 - Accessibility pass: content descriptions are partial, no dynamic type or contrast audit.
   Spec 14.
+
+## Known structural problem: gesture layers claiming each other's touches
+
+Not a bug list. One design fault that keeps producing bugs.
+
+The design card stacks several independent pointer handlers over the same area: the canvas gesture
+layer (select, drag, resize, rotate, pan, free draw), the selection pill, and the crop frame. Each
+one decides for itself what a touch means, and a handler that is not on top can still claim the
+touch stream, because being drawn above something does not stop the thing below from consuming
+the movement. `zIndex` fixes what the user sees, not who receives the touch.
+
+Three separate defects in one afternoon came from this, each of which looked like broken wiring:
+
+- the pill's four buttons were laid out and labelled but never received a tap;
+- the AI rail slot looked live because the slot itself was not disabled, only the entry in the
+  chip list was;
+- the crop frame drew with its four handles and never moved, because the canvas gesture layer
+  started panning on the first movement of the drag and marked it taken.
+
+The patches so far are local: raise the pill, disable the slot, and stop composing the gesture
+layer while the crop frame is up. They work or they are being verified one at a time. They do not
+remove the fault.
+
+The fix, when the tool work is finished and the user is not installing every hour: one gesture
+layer for the design area that switches behaviour by mode (idle, selected, crop, draw, text edit)
+and hands the touch to exactly one of them. Every other handler becomes a passive view. Until
+then, treat any new control placed over the canvas as suspect until it is seen responding on a
+device.
+
+## Crop: built, disabled, not understood
+
+The crop tool exists in the source and is out of the rail in 0.3.7. It draws a frame over the
+document with four handles on the edges, and the handles do not receive touches.
+
+What was ruled out on a device, one attempt each:
+
+- the handles being drawn in the wrong place (they are on the card edges now);
+- the canvas gesture layer taking the drag (it is not composed while crop is open);
+- the frame sitting in the wrong parent (it is back in the card, and its scale matches the card);
+- the app hanging in crop mode (the sheet's buttons respond immediately).
+
+What is observed: with the crop overlay composed, nothing inside the design card receives a touch
+at all, and the log inside the handle's drag handler never fires. Outside crop mode the same card
+takes taps and drags normally.
+
+That is where it was left, after four attempts. The next person to pick it up should start from
+"the overlay's presence blocks the card", not from the frame's geometry, which is now right.

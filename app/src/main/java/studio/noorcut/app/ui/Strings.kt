@@ -98,4 +98,12 @@ class T(val lang: Lang) {
   val qualityBalanced = s("متوازن", "Balanced")
   val qualityHigh = s("عالي", "High")
   val back = s("رجوع", "Back")
+  val drawFree = s("رسم حر", "Freehand")
+  val thickness = s("السمك", "Thickness")
+  val blendNormal = s("عادي", "Normal")
+  val blendMultiply = s("ضرب", "Multiply")
+  val blendScreen = s("شاشة", "Screen")
+  val blendOverlay = s("تراكب", "Overlay")
+  val blendDarken = s("داكن", "Darken")
+  val blendLighten = s("فاتح", "Lighten")
 }

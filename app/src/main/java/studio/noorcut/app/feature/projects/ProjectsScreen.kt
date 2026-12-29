@@ -71,13 +71,24 @@ fun ProjectsScreen(t: T, onOpen: (String) -> Unit, onSettings: () -> Unit = {}) 
   LaunchedEffect(Unit) { reload() }
 
   LaunchedEffect(items) {
+    if (items.isEmpty()) return@LaunchedEffect
+    // a cached preview first, so the list is never a wall of empty boxes
+    withContext(Dispatchers.IO) {
+      items.forEach { doc ->
+        if (thumbs[doc.id] == null) store.loadThumb(doc.id)?.let { bmp -> thumbs[doc.id] = bmp }
+      }
+    }
     val missing = items.filter { thumbs[it.id] == null }
     if (missing.isEmpty()) return@LaunchedEffect
     val rendered = withContext(Dispatchers.Default) {
       missing.mapNotNull { doc ->
         try {
-          doc.id to DocRenderer.render(doc, 180, store.assetsDir(doc.id))
-        } catch (_: Throwable) {
+          val bmp = DocRenderer.render(doc, 180, store.assetsDir(doc.id))
+          store.saveThumb(doc.id, bmp)
+          doc.id to bmp
+        } catch (t: Throwable) {
+          // a thumbnail that silently disappears is invisible in the UI, so say why in the log
+          android.util.Log.e("NCRAFT", "thumb failed for ${doc.id}: ${t.javaClass.simpleName}: ${t.message}")
           null
         }
       }

@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome layer: Android needs a single-colour silhouette for the status bar and
+     themed icons, so this is a white N traced to the artwork's own letterform - the same
+     stem widths and letter box as the N in the icon, with the gradients dropped. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
   android:width="108dp" android:height="108dp"
   android:viewportWidth="108" android:viewportHeight="108">
-  <path android:fillColor="#FFFFFF"
-    android:pathData="M30,78 L30,30 L44,30 L64,64 L64,30 L78,30 L78,78 L64,78 L44,44 L44,78 Z" />
+  <group android:translateX="18" android:translateY="18"
+         android:scaleX="0.72" android:scaleY="0.72">
+    <path android:fillColor="#FFFFFF"
+      android:pathData="M0,0 L26,0 L26,100 L0,100 Z M74,0 L100,0 L100,100 L74,100 Z M26,0 L52,0 L74,100 L48,100 Z" />
+  </group>
 </vector>

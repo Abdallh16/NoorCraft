@@ -193,6 +193,17 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
     commit(_state.value.doc.copy(layers = _state.value.doc.layers + layer), layer.id)
   }
 
+  /** An emoji sticker: a text layer holding one symbol, big enough to see and drag like any element. */
+  fun addEmoji(symbol: String) {
+    val layer = LayerModel(
+      id = UUID.randomUUID().toString(),
+      kind = LayerKind.TEXT,
+      name = symbol,
+      text = TextProps(text = symbol, fontSize = 220f, color = 0xFF1F2933.toInt(), bold = false)
+    )
+    commit(_state.value.doc.copy(layers = _state.value.doc.layers + layer), layer.id)
+  }
+
   /** Appends a freehand vector stroke to the topmost drawing layer (or creates one). */
   fun addDrawingStroke(points: List<studio.noorcut.app.core.model.DrawPoint>, color: Int, width: Float) {
     if (points.isEmpty()) return
@@ -509,6 +520,7 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
 
   fun setText(text: String) = updateSelected { l -> l.copy(text = (l.text ?: TextProps()).copy(text = text)) }
   fun setFontSize(size: Float) = updateSelected { l -> l.copy(text = (l.text ?: TextProps()).copy(fontSize = size)) }
+  fun setLineSpacing(value: Float) = updateSelected { l -> l.copy(text = (l.text ?: TextProps()).copy(lineSpacing = value.coerceIn(0.6f, 3f))) }
   fun setTextColor(color: Int) = updateSelected { l -> l.copy(text = (l.text ?: TextProps()).copy(color = color)) }
   fun setFontFamily(family: String) = updateSelected { l -> l.copy(text = (l.text ?: TextProps()).copy(fontFamily = family)) }
   fun setBold(bold: Boolean) = updateSelected { l -> l.copy(text = (l.text ?: TextProps()).copy(bold = bold)) }
@@ -744,7 +756,8 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
     var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
     for (l in doc.layers) {
       if (l.id !in ids) continue
-      val b = DocRenderer.boundsOf(doc, l)
+      // the frame wraps the ink, not the layout box
+      val b = DocRenderer.paintedBoundsOf(doc, l)
       val s = l.transform.scale
       val cx = b.centerX() + l.transform.x
       val cy = b.centerY() + l.transform.y
@@ -759,6 +772,13 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
 
   fun dragTo(x: Float, y: Float, zoom: Float, rotation: Float) {
     val doc = _state.value.doc
+    // once he moves it himself, it is his doing again and the banner may speak
+    if (doc.cropMuted.isNotEmpty()) {
+      val moved = _state.value.selectedId
+      if (moved != null && moved in doc.cropMuted) {
+        _state.value = _state.value.copy(doc = doc.copy(cropMuted = doc.cropMuted - moved))
+      }
+    }
     val sel = selected() ?: return
     val ids = memberIds().toSet()
     if (ids.size <= 1) {
@@ -807,7 +827,7 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
     var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
     for (l in doc.layers) {
       if (l.id !in ids) continue
-      val b = DocRenderer.boundsOf(doc, l)
+      val b = DocRenderer.inkBoundsOf(doc, l)
       val s = l.transform.scale
       val cx = b.centerX() + l.transform.x
       val cy = b.centerY() + l.transform.y
@@ -861,11 +881,25 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
     commit(doc.copy(layers = doc.layers.filterNot { it.id == id }), if (_state.value.selectedId == id) null else _state.value.selectedId)
   }
 
+  /**
+   * Deleting used to clear the selection and drop the layers in the same change list, which took
+   * the sheet, the pill and the selection frame out of the composition while the document changed
+   * underneath them. Compose removed a node twice and the app died (NullPointerException in
+   * LayoutNode.onChildRemoved). The selection is cleared first, on its own frame, and the layer is
+   * removed on the next one, so each change list only does one job.
+   */
   fun deleteSelected() {
     val sel = _state.value.selectedId ?: return
     val ids = memberIds().toSet()
-    val layers = _state.value.doc.layers.filterNot { it.id in ids }
-    commit(_state.value.doc.copy(layers = layers), null)
+    if (ids.isEmpty()) return
+    _state.value = _state.value.copy(selectedId = null)
+    viewModelScope.launch {
+      delay(60)
+      val doc = _state.value.doc
+      val layers = doc.layers.filterNot { it.id in ids }
+      if (layers.size == doc.layers.size) return@launch
+      commit(doc.copy(layers = layers), null)
+    }
   }
 
   fun duplicateSelected() {
@@ -976,6 +1010,39 @@ class EditorViewModel(app: Application, val docId: String) : AndroidViewModel(ap
     val item = layers.removeAt(index)
     layers.add(target, item)
     commit(_state.value.doc.copy(layers = layers), id)
+  }
+
+  /** Trims the document to [rect] (canvas coordinates) and shifts every layer so the
+   *  design that was visible inside that rect stays exactly where it was. */
+  fun applyCrop(left: Float, top: Float, width: Float, height: Float) {
+    val doc = _state.value.doc
+    val w = width.toInt().coerceIn(64, 8192)
+    val h = height.toInt().coerceIn(64, 8192)
+    val dx = doc.width / 2f - (left + w / 2f)
+    val dy = doc.height / 2f - (top + h / 2f)
+    // Every layer is positioned relative to the canvas centre, so the crop offset dx/dy keeps
+    // them where they were in the artwork. Drawings are the exception: their strokes are stored in
+    // absolute canvas coordinates, so a centre-relative shift moves them by half the size change
+    // on top of the crop - that is why a stroke drawn after a crop landed away from the finger.
+    val layers = doc.layers.map { l ->
+      if (l.kind == LayerKind.DRAWING) {
+        l.copy(transform = l.transform.copy(x = l.transform.x - left, y = l.transform.y - top))
+      } else {
+        l.copy(transform = l.transform.copy(x = l.transform.x + dx, y = l.transform.y + dy))
+      }
+    }
+    // what the crop trimmed is not a mistake he made: keep those layers, but do not warn about them
+    val cropped = doc.copy(width = w, height = h, layers = layers, cropMuted = emptyList())
+    val muted = layers.filter { l ->
+      if (!l.visible || l.kind == LayerKind.BACKGROUND) return@filter false
+      val b = DocRenderer.boundsOf(cropped, l)
+      val hw = b.width() * l.transform.scale / 2f
+      val hh = b.height() * l.transform.scale / 2f
+      val cx = b.centerX() + l.transform.x
+      val cy = b.centerY() + l.transform.y
+      cx - hw < -1f || cx + hw > w + 1f || cy - hh < -1f || cy + hh > h + 1f
+    }.map { it.id }
+    commit(cropped.copy(cropMuted = muted), _state.value.selectedId)
   }
 
   fun setBackground(color: Int) {

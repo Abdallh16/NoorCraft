@@ -14,8 +14,8 @@ android {
     applicationId = "studio.noorcut.app"
     minSdk = 24
     targetSdk = 34
-    versionCode = 1
-    versionName = "0.1.0"
+    versionCode = 35
+    versionName = "0.6.0"
     vectorDrawables { useSupportLibrary = true }
     ndk { abiFilters += (abisProp ?: listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")) }
   }

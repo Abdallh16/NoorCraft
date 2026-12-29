@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Concept A: cream stems, amber diagonal. The colour break sits on the heaviest stroke,
+     so the mark still reads when the launcher draws it at 24dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+  android:width="108dp" android:height="108dp"
+  android:viewportWidth="108" android:viewportHeight="108">
+  <group android:translateX="11" android:translateY="11"
+         android:scaleX="0.86" android:scaleY="0.86">
+    <path android:fillColor="#F5EFE6"
+      android:pathData="M19.5,17 L38.5,17 L38.5,81 L19.5,81 Z" />
+    <path android:fillColor="#F5EFE6"
+      android:pathData="M61.5,17 L80.5,17 L80.5,81 L61.5,81 Z" />
+    <path android:fillColor="#F59E0B"
+      android:pathData="M29.75,17 L47.25,17 L70.25,81 L52.75,81 Z" />
+  </group>
+</vector>

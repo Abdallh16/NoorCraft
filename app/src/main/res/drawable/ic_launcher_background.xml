@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The flat navy of Abdullah's own tile, sampled from the artwork (#211E4D). The artwork
+     itself is the foreground layer, which is the arrangement every launcher masks reliably;
+     this only fills the four corner slivers the tile's rounded corners leave bare. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
   android:width="108dp" android:height="108dp"
   android:viewportWidth="108" android:viewportHeight="108">
-  <path android:fillColor="#0F766E" android:pathData="M0,0h108v108H0z" />
-  <path android:fillColor="#0B5B55" android:pathData="M0,108L108,0v22L22,108z" android:fillAlpha="0.35" />
+  <path android:fillColor="#211E4D" android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
 </vector>

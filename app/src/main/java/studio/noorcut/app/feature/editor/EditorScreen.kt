@@ -69,8 +69,18 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.FontDownload
+import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.filled.Flip
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.Widgets
+import androidx.compose.material.icons.filled.Category
+import androidx.compose.material.icons.filled.Brush
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -86,11 +96,14 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
@@ -117,9 +130,9 @@ import studio.noorcut.app.ui.accentFor
 private val CanvasBackdrop = Color(0xFFE9E3D6)
 private val DotInk = Color(0x1F2B2B2B)
 private val SheetHeight = 260.dp
-// the layer list is a browsing panel: it opens tall enough for several rows and floats
-// over the canvas instead of shrinking it, the way the panels people compare us to behave
-private val LayersSheetHeight = 440.dp
+// the layer list used to float over the canvas at 440dp, which hid the poster he was judging.
+// it is a browsing panel now: shorter, scrolling, and the canvas keeps the room above it
+private val LayersSheetHeight = 300.dp
 private val GuideColor = Color(0xFF7C3AED)
 // off by his call: their chrome samples a colour from the artwork, ours keeps its own
 private const val USE_DERIVED_ACCENT = false
@@ -152,7 +165,21 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
   } else Teal
 
   var activeTool by remember { mutableStateOf("") }
+  var cropRect by remember { mutableStateOf<android.graphics.RectF?>(null) }
+  // crop runs on its own screen, so nothing in the editor competes for the gesture
+  var cropScreen by remember { mutableStateOf(false) }
   val sheetOpen = activeTool.isNotEmpty() || selected != null
+  // A tap must put the frame and the pill under his finger immediately. Building the settings
+  // sheet for the new element type in the same frame is what made selection feel heavy on a J6,
+  // so the sheet is held back one frame and the canvas gets the first one.
+  var sheetHeld by remember { mutableStateOf(false) }
+  androidx.compose.runtime.LaunchedEffect(selected?.id, activeTool) {
+    if (selected != null || activeTool.isNotEmpty()) {
+      sheetHeld = true
+      withFrameNanos { }
+      sheetHeld = false
+    }
+  }
   var showExport by remember { mutableStateOf(false) }
   var showSave by remember { mutableStateOf(false) }
   var pendingExport by remember { mutableStateOf<Triple<String, Boolean, Boolean>?>(null) }
@@ -160,6 +187,7 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
   var recents by remember { mutableStateOf(listOf<Int>()) }
 
   var dragBitmap by remember { mutableStateOf<Bitmap?>(null) }
+  var dragInk by remember { mutableStateOf<android.graphics.RectF?>(null) }
   var dragId by remember { mutableStateOf<String?>(null) }
   var dragPan by remember { mutableStateOf(Offset.Zero) }
   var guidesV by remember { mutableStateOf(listOf<Float>()) }
@@ -209,6 +237,20 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           }
           if (body == null) Toast.makeText(context, "الملف مش مقروء", Toast.LENGTH_SHORT).show()
           else vm.importElementBundle(body)
+        }
+        ext == "zip" || mime.contains("zip") -> {
+          val added = try {
+            studio.noorcut.app.core.render.UserFonts.importArchive(context, uri)
+          } catch (t: Throwable) {
+            emptyList()
+          }
+          if (added.isEmpty()) {
+            Toast.makeText(context, "الملف مفيهوش خطوط", Toast.LENGTH_LONG).show()
+          } else {
+            studio.noorcut.app.core.render.DocRenderer.registerUserFonts(context)
+            fontTick += 1
+            Toast.makeText(context, "اتضاف ${added.size} خط", Toast.LENGTH_SHORT).show()
+          }
         }
         else -> Toast.makeText(context, "الصيغة دي مش مدعومة لسه", Toast.LENGTH_SHORT).show()
       }
@@ -275,6 +317,19 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
     if (doc.palette.isNotEmpty()) recents = doc.palette.take(8)
   }
 
+  if (cropScreen) {
+    CropScreen(
+      doc = doc,
+      assetsDir = vm.assetsDir,
+      onCancel = { cropScreen = false },
+      onApply = { r ->
+        cropScreen = false
+        vm.applyCrop(r.left, r.top, r.width(), r.height())
+      }
+    )
+    return
+  }
+
   Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding()) {
     EditorTopBar(t, doc.name, state.saved, state.canUndo, state.canRedo, state.undoDepth, state.redoDepth, exitEditor, { vm.undo() }, { vm.redo() }, { showExport = true }, onNameClick = { showSave = true })
 
@@ -296,9 +351,16 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
       }
     ) {
       BoxWithConstraints(
-        Modifier.fillMaxSize().padding(bottom = if (sheetOpen && activeTool != "layers") SheetHeight else 0.dp),
+        Modifier.fillMaxSize().padding(bottom = if (sheetOpen) if (activeTool == "layers") LayersSheetHeight else SheetHeight else 0.dp),
         contentAlignment = Alignment.Center
       ) {
+        // the rect the preview is actually drawn into, and the rect that receives touches:
+        // converting a touch with the touch box alone put taps a third of a page off the ink
+        var imgRect by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+        var touchRect by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+        var overlayRect by remember { mutableStateOf(androidx.compose.ui.geometry.Rect.Zero) }
+        // touch-down to first frame with the selection drawn, so "it feels slow" has a number
+        var tapAtNanos by remember { mutableStateOf(0L) }
         val aspect = doc.width.toFloat() / doc.height.toFloat()
         val availableW = maxWidth - 20.dp
         val availableH = maxHeight - 16.dp
@@ -318,7 +380,191 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
             }
           }
           preview?.let {
-            Image(bitmap = it.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            Image(bitmap = it.asImageBitmap(), contentDescription = null,
+              modifier = Modifier.fillMaxSize().onGloballyPositioned { imgRect = it.boundsInRoot() },
+              // FillBounds, not Fit: the preview bitmap is rendered at exactly the doc's aspect, so
+              // stretching it onto the node makes the node rect the page rect. Fit sized it by the
+              // bitmap's intrinsic dp size instead, drew the page at ~82% of the node and left every
+              // touch conversion off by the margin.
+              contentScale = ContentScale.FillBounds)
+          }
+          // while the crop frame is up it owns the design area, so the canvas gesture layer steps out
+          if (activeTool != "crop") {
+          Box(
+            Modifier
+              .matchParentSize()
+              .onGloballyPositioned { touchRect = it.boundsInRoot() }
+              .pointerInput(doc.id, isDrawing, drawColor, drawWidth) {
+                val slop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                  val down = awaitFirstDown(requireUnconsumed = false)
+                  tapAtNanos = System.nanoTime()
+                  // one conversion for every touch: the canvas origin is wherever the preview is
+                  // actually drawn, not where the touch box happens to sit
+                  val ox = if (imgRect.width > 0f) imgRect.left - touchRect.left else 0f
+                  val oy = if (imgRect.width > 0f) imgRect.top - touchRect.top else 0f
+                  val k = if (imgRect.width > 0f) imgRect.width / doc.width.toFloat() else size.width.toFloat() / doc.width.toFloat()
+                  android.util.Log.i("NoorCraft", "rects img=$imgRect touch=$touchRect ox=$ox oy=$oy k=$k")
+                  if (isDrawing) {
+                    val pts = mutableListOf(down.position)
+                    liveStroke = pts.toList()
+                    down.consume()
+                    while (true) {
+                      val ev = awaitPointerEvent()
+                      val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                      if (!ch.pressed) break
+                      val last = pts.last()
+                      if ((ch.position - last).getDistance() >= 2.5f) {
+                        pts.add(ch.position)
+                        liveStroke = pts.toList()
+                      }
+                      ch.consume()
+                    }
+                    val docPts = pts.map {
+                      studio.noorcut.app.core.model.DrawPoint(
+                        x = ((it.x - ox) / k).coerceIn(0f, doc.width.toFloat()),
+                        y = ((it.y - oy) / k).coerceIn(0f, doc.height.toFloat())
+                      )
+                    }
+                    liveStroke = emptyList()
+                    vm.addDrawingStroke(docPts, drawColor, drawWidth)
+                    return@awaitEachGesture
+                  }
+                  val d0 = vm.state.value.doc
+                  val selId = vm.state.value.selectedId
+                  val sel0 = d0.layers.firstOrNull { it.id == selId && !it.locked && it.kind != LayerKind.BACKGROUND && it.kind != LayerKind.DRAWING }
+
+                  var mode = "pan"
+                  var target: LayerModel? = null
+                  var startScale = 1f
+                  var startDist = 1f
+
+                  if (sel0 != null) {
+                    val b = DocRenderer.boundsOf(d0, sel0)
+                    val cx = (b.centerX() + sel0.transform.x) * k + ox
+                    val cy = (b.centerY() + sel0.transform.y) * k + oy
+                    val hw = b.width() * sel0.transform.scale / 2f * k
+                    val hh = b.height() * sel0.transform.scale / 2f * k
+                    val hitR = 30.dp.toPx()
+                    val tinyHit = hw * 2f < 64.dp.toPx() && hh * 2f < 64.dp.toPx()
+                    val outHit = if (tinyHit) 24.dp.toPx() else 0f
+                    val rad = Math.toRadians(sel0.transform.rotation.toDouble())
+                    val cosA = kotlin.math.cos(rad).toFloat()
+                    val sinA = kotlin.math.sin(rad).toFloat()
+                    fun rotCorner(dx: Float, dy: Float): Offset =
+                      Offset(cx + dx * cosA - dy * sinA, cy + dx * sinA + dy * cosA)
+                    val tl = rotCorner(-hw, -hh)
+                    val tr = rotCorner(hw, -hh)
+                    val bl = if (tinyHit) rotCorner(-hw - outHit, hh + outHit) else rotCorner(-hw, hh)
+                    val br = if (tinyHit) rotCorner(hw + outHit, hh + outHit) else rotCorner(hw, hh)
+                    if ((down.position - br).getDistance() < hitR) {
+                      mode = "rotate"
+                      target = sel0
+                      rotCenter = Offset(cx, cy)
+                      rotStart = Math.toDegrees(kotlin.math.atan2((down.position.y - cy).toDouble(), (down.position.x - cx).toDouble())).toFloat()
+                      rotBase = sel0.transform.rotation
+                    } else if ((down.position - bl).getDistance() < hitR || (!tinyHit && ((down.position - tl).getDistance() < hitR || (down.position - tr).getDistance() < hitR))) {
+                      mode = "resize"
+                      target = sel0
+                      startScale = sel0.transform.scale
+                      startDist = (down.position - Offset(cx, cy)).getDistance().coerceAtLeast(1f)
+                    }
+                  }
+                  if (mode == "pan") {
+                    val hit = DocRenderer.hitTest(d0, (down.position.x - ox) / k, (down.position.y - oy) / k)
+                    // a tap on an object must never be swallowed: pan is the default mode, so a
+                    // plain tap selects whatever is under the finger before any move is considered
+                    android.util.Log.i("NoorCraft", "tap mode=$mode hit=${hit?.id} sel=$selId drawing=$isDrawing pos=${down.position} size=$size k=$k doc=${d0.width}x${d0.height}")
+                    if (hit != null) {
+                      target = hit
+                      if (hit.id != selId) vm.select(hit.id)
+                    }
+                  }
+
+                  val tgt = target
+                  // the drag ghost used to be rendered here, on every touch-down, which put a
+                  // bitmap render on the path of a plain tap. it is built on the first move now.
+                  if (tgt != null) dragId = tgt.id
+
+                  var total = Offset.Zero
+                  var zoom = 1f
+                  var rot = 0f
+                  var factor = 1f
+                  var moved = false
+                  var finalPos = Offset(tgt?.transform?.x ?: 0f, tgt?.transform?.y ?: 0f)
+
+                  while (true) {
+                    val ev = awaitPointerEvent()
+                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!ch.pressed) break
+                    if (tgt == null) continue
+                    if (mode == "rotate") {
+                      val a = Math.toDegrees(kotlin.math.atan2((ch.position.y - rotCenter.y).toDouble(), (ch.position.x - rotCenter.x).toDouble())).toFloat()
+                      rot = rotBase + (a - rotStart)
+                      dragRot = rot
+                      moved = true
+                      ch.consume()
+                    } else if (mode == "resize") {
+                      val b = DocRenderer.boundsOf(d0, tgt)
+                      val cx = (b.centerX() + tgt.transform.x) * k
+                      val cy = (b.centerY() + tgt.transform.y) * k
+                      val dist = (ch.position - Offset(cx, cy)).getDistance().coerceAtLeast(1f)
+                      factor = (dist / startDist).coerceIn(0.15f, 8f)
+                      dragZoom = factor
+                      moved = true
+                      ch.consume()
+                    } else {
+                      total += ch.positionChange()
+                      if (ev.changes.size > 1) {
+                        zoom *= ev.calculateZoom()
+                        rot += ev.calculateRotation()
+                      }
+                      if (total.getDistance() > slop) {
+                        if (!moved && dragBitmap == null && tgt != null) {
+                          val pv = DocRenderer.renderLayerPreview(d0, tgt, 360, vm.assetsDir)
+                          dragBitmap = pv?.bitmap
+                          dragInk = pv?.ink
+                        }
+                        moved = true
+                        val px = tgt.transform.x + total.x / k
+                        val py = tgt.transform.y + total.y / k
+                        val snap = snapTransform(d0, tgt, px, py, 14f / k)
+                        finalPos = Offset(snap.x, snap.y)
+                        guidesV = snap.vGuides
+                        guidesH = snap.hGuides
+                        dragPan = Offset((snap.x - tgt.transform.x) * k, (snap.y - tgt.transform.y) * k)
+                        dragZoom = zoom
+                        dragRot = rot
+                        ch.consume()
+                      }
+                    }
+                  }
+
+                  if (tgt != null) {
+                    if (mode == "rotate") {
+                      if (moved) vm.setRotation(rot)
+                    } else if (mode == "resize") {
+                      if (moved) vm.setScale(startScale * factor)
+                    } else if (moved) {
+                      vm.dragTo(finalPos.x, finalPos.y, zoom, rot)
+                    }
+                  } else if (total.getDistance() < slop) {
+                    vm.select(null)
+                  }
+                  dragId = null
+                  val oldDrag = dragBitmap
+                  dragBitmap = null
+                  dragInk = null
+                  oldDrag?.recycle()
+                  dragPan = Offset.Zero
+                  dragZoom = 1f
+                  dragRot = 0f
+                  guidesV = emptyList()
+                  guidesH = emptyList()
+                }
+              }
+          )
+        }
           }
 
           // warn, never block: an object hanging off the canvas is a mistake worth flagging
@@ -326,6 +572,7 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
             var n = 0
             for (l in doc.layers) {
               if (!l.visible || l.kind == LayerKind.BACKGROUND) continue
+              if (l.id in doc.cropMuted) continue
               val b = DocRenderer.boundsOf(doc, l)
               val hw = b.width() * l.transform.scale / 2f
               val hh = b.height() * l.transform.scale / 2f
@@ -351,8 +598,12 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
             Surface(
               color = Color(0xFF2A2A2A),
               shape = RoundedCornerShape(50),
-              modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp)
-                .offset(y = if (dockPill) (-52).dp else 0.dp)
+              // a docked pill used to be offset above the canvas card, which put it outside its
+              // parent: it drew over the top bar and every tap went to the bar instead of the pill.
+              // it now docks to the bottom edge of the canvas, always inside the card and reachable.
+              modifier = Modifier
+                .align(if (dockPill) Alignment.BottomCenter else Alignment.TopCenter)
+                .padding(if (dockPill) 10.dp else 6.dp)
             ) {
               Row(verticalAlignment = Alignment.CenterVertically) {
                 Row(
@@ -365,17 +616,17 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                 ) {
                   Icon(Icons.Filled.Close, contentDescription = t.cancel, tint = Color.White, modifier = Modifier.size(16.dp))
                 }
+                // every icon in this bar does something; a bar of dead buttons is worse than no bar
                 listOf(
-                  "move" to Icons.Filled.Transform,
-                  "frame" to Icons.Filled.Star,
-                  "full" to Icons.Filled.Layers
-                ).forEach { (key, icon) ->
+                  Triple(Icons.Filled.ContentCopy, "نسخة") { vm.duplicateSelected() },
+                  Triple(Icons.Filled.Delete, "حذف") { vm.deleteSelected() },
+                  Triple(if (selected.locked) Icons.Filled.Lock else Icons.Filled.LockOpen, "قفل") { vm.toggleLock(selected.id) },
+                  Triple(Icons.Filled.Layers, "طبقات") { activeTool = "layers" }
+                ).forEach { (icon, label, action) ->
                   Box(
-                    Modifier.clickable {
-                      if (key == "frame") activeTool = ""
-                    }.padding(horizontal = 14.dp, vertical = 8.dp)
+                    Modifier.clip(RoundedCornerShape(50)).clickable { action() }.padding(horizontal = 14.dp, vertical = 8.dp)
                   ) {
-                    Icon(icon, contentDescription = key, tint = if (key == "move") Teal else Color.White.copy(alpha = 0.85f), modifier = Modifier.size(16.dp))
+                    Icon(icon, contentDescription = label, tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(16.dp))
                   }
                 }
               }
@@ -413,12 +664,27 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           }
 
           if (selected != null && selected.kind != LayerKind.BACKGROUND) {
-            Canvas(Modifier.matchParentSize()) {
-              val k = size.width / doc.width.toFloat()
+            // logged on every selection change so a "the frame is wrong" report can be answered
+            // from the device log without another round trip
+            LaunchedEffect(selected.id, doc.layers.size) {
+              val ib = DocRenderer.inkBoundsOf(doc, selected)
+              val fb = vm.selectionBounds()
+              android.util.Log.i("NoorCraft", "sel ${selected.id} kind=${selected.kind} ink=$ib frame=$fb doc=${doc.width}x${doc.height}")
+            }
+            Canvas(Modifier.matchParentSize().onGloballyPositioned { overlayRect = it.boundsInRoot() }) {
+              // the frame is drawn in the same space as the poster: the poster's rect, moved into
+              // this canvas's own origin. Using the touch box put the handles beside the word.
+              val k = if (imgRect.width > 0f) imgRect.width / doc.width.toFloat() else size.width / doc.width.toFloat()
+              val oxo = if (imgRect.width > 0f && overlayRect.width > 0f) imgRect.left - overlayRect.left else 0f
+              val oyo = if (imgRect.width > 0f && overlayRect.width > 0f) imgRect.top - overlayRect.top else 0f
               val b = vm.selectionBounds() ?: DocRenderer.boundsOf(doc, selected)
+              if (tapAtNanos > 0L) {
+                android.util.Log.i("NoorCraft", "frame after tap ${(System.nanoTime() - tapAtNanos) / 1000000}ms")
+                tapAtNanos = 0L
+              }
               val sc = dragZoom
-              val cx = b.centerX() * k + dragPan.x
-              val cy = b.centerY() * k + dragPan.y
+              val cx = b.centerX() * k + oxo + dragPan.x
+              val cy = b.centerY() * k + oyo + dragPan.y
               val hw = b.width() * sc / 2f * k
               val hh = b.height() * sc / 2f * k
               // The layer is marked by handles floating on its box; nothing is drawn on its edges.
@@ -435,8 +701,14 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
               val hs = handleDp.dp.toPx() / 2f
               // a small object gets no corner squares at all: a thin outline and two handles
               // parked outside it, so the selection never sits on the artwork
-              val tiny = objMin < 64.dp.toPx()
-              val out = if (tiny) hs + 12.dp.toPx() else 0f
+              // small means small in both directions: a wide paragraph is short in one axis
+              // only, and it still needs its four corners
+              // always four corner handles: a thin outline around a small word is the rectangle
+              // he kept calling out, so the small-object path draws the same four corners, just smaller
+              val tiny = false
+              // corner squares are parked outside the ink by half a handle plus 2dp: a handle
+              // that covers a letter is worse than no handle at all
+              val out = if (tiny) hs + 12.dp.toPx() else hs + 2.dp.toPx()
               val bw = handleDp.dp.toPx() / 2f
               val bt = (handleDp * 0.28f).dp.toPx() / 2f
               val handleFill = Color(0xFF2A2A2A)
@@ -498,11 +770,20 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
                   squareAt(cx - hw - out, cy + hh + out, "scale")
                   squareAt(cx + hw + out, cy + hh + out, "rotate")
                 } else {
-                  squareAt(cx - hw, cy - hh, "scale")
-                  squareAt(cx + hw, cy - hh, "scale")
-                  squareAt(cx - hw, cy + hh, "scale")
-                  squareAt(cx + hw, cy + hh, "rotate")
+                  squareAt(cx - hw - out, cy - hh - out, "scale")
+                  squareAt(cx + hw + out, cy - hh - out, "scale")
+                  squareAt(cx - hw - out, cy + hh + out, "scale")
+                  squareAt(cx + hw + out, cy + hh + out, "rotate")
                 }
+              }
+              // Four corner handles, nothing on the edges: an outline across the top and bottom
+              // is what made the selection read as a rectangle drawn over his poster.
+              // the object is exactly centred: say so with a full-length guide, not just a drag hint
+              if (kotlin.math.abs(cx - size.width / 2f) < 1.5f) {
+                drawLine(GuideColor, Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), strokeWidth = 1.8f)
+              }
+              if (kotlin.math.abs(cy - size.height / 2f) < 1.5f) {
+                drawLine(GuideColor, Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), strokeWidth = 1.8f)
               }
               guidesV.forEach { gx ->
                 val px = gx * k
@@ -539,13 +820,18 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           val db = dragBitmap
           if (db != null && dl != null) {
             Canvas(Modifier.matchParentSize()) {
-              val k = size.width / doc.width.toFloat()
+              val k = if (imgRect.width > 0f) imgRect.width / doc.width.toFloat() else size.width / doc.width.toFloat()
+              val oxo = if (imgRect.width > 0f && overlayRect.width > 0f) imgRect.left - overlayRect.left else 0f
+              val oyo = if (imgRect.width > 0f && overlayRect.width > 0f) imgRect.top - overlayRect.top else 0f
               val b = DocRenderer.boundsOf(doc, dl)
+              // the preview bitmap is cropped to the ink, so it must be placed by the ink's centre,
+              // not the box's - otherwise the layer visibly jumps when the drag is released
+              val ink = dragInk ?: android.graphics.RectF(b.left, b.top, b.right, b.bottom)
               val sc = dl.transform.scale * dragZoom
-              val cx = (b.centerX() + dl.transform.x) * k + dragPan.x
-              val cy = (b.centerY() + dl.transform.y) * k + dragPan.y
-              val w = (b.width() * sc * k).toInt().coerceAtLeast(1)
-              val h = (b.height() * sc * k).toInt().coerceAtLeast(1)
+              val cx = (ink.centerX() + dl.transform.x) * k + oxo + dragPan.x
+              val cy = (ink.centerY() + dl.transform.y) * k + oyo + dragPan.y
+              val w = (ink.width() * sc * k).toInt().coerceAtLeast(1)
+              val h = (ink.height() * sc * k).toInt().coerceAtLeast(1)
               withTransform({ rotate(dl.transform.rotation + dragRot, Offset(cx, cy)) }) {
                 drawImage(
                   image = db.asImageBitmap(),
@@ -556,171 +842,80 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
             }
           }
 
-          Box(
-            Modifier
-              .matchParentSize()
-              .pointerInput(doc.id, isDrawing, drawColor, drawWidth) {
-                val slop = viewConfiguration.touchSlop
-                awaitEachGesture {
-                  val down = awaitFirstDown(requireUnconsumed = false)
-                  val k = size.width.toFloat() / doc.width.toFloat()
-                  if (isDrawing) {
-                    val pts = mutableListOf(down.position)
-                    liveStroke = pts.toList()
-                    down.consume()
-                    while (true) {
-                      val ev = awaitPointerEvent()
-                      val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                      if (!ch.pressed) break
-                      val last = pts.last()
-                      if ((ch.position - last).getDistance() >= 2.5f) {
-                        pts.add(ch.position)
-                        liveStroke = pts.toList()
-                      }
-                      ch.consume()
-                    }
-                    val docPts = pts.map {
-                      studio.noorcut.app.core.model.DrawPoint(
-                        x = (it.x / k).coerceIn(0f, doc.width.toFloat()),
-                        y = (it.y / k).coerceIn(0f, doc.height.toFloat())
-                      )
-                    }
-                    liveStroke = emptyList()
-                    vm.addDrawingStroke(docPts, drawColor, drawWidth)
-                    return@awaitEachGesture
-                  }
-                  val d0 = vm.state.value.doc
-                  val selId = vm.state.value.selectedId
-                  val sel0 = d0.layers.firstOrNull { it.id == selId && !it.locked && it.kind != LayerKind.BACKGROUND && it.kind != LayerKind.DRAWING }
-
-                  var mode = "pan"
-                  var target: LayerModel? = null
-                  var startScale = 1f
-                  var startDist = 1f
-
-                  if (sel0 != null) {
-                    val b = DocRenderer.boundsOf(d0, sel0)
-                    val cx = (b.centerX() + sel0.transform.x) * k
-                    val cy = (b.centerY() + sel0.transform.y) * k
-                    val hw = b.width() * sel0.transform.scale / 2f * k
-                    val hh = b.height() * sel0.transform.scale / 2f * k
-                    val hitR = 30.dp.toPx()
-                    val tinyHit = minOf(hw, hh) * 2f < 64.dp.toPx()
-                    val outHit = if (tinyHit) 24.dp.toPx() else 0f
-                    val rad = Math.toRadians(sel0.transform.rotation.toDouble())
-                    val cosA = kotlin.math.cos(rad).toFloat()
-                    val sinA = kotlin.math.sin(rad).toFloat()
-                    fun rotCorner(dx: Float, dy: Float): Offset =
-                      Offset(cx + dx * cosA - dy * sinA, cy + dx * sinA + dy * cosA)
-                    val tl = rotCorner(-hw, -hh)
-                    val tr = rotCorner(hw, -hh)
-                    val bl = if (tinyHit) rotCorner(-hw - outHit, hh + outHit) else rotCorner(-hw, hh)
-                    val br = if (tinyHit) rotCorner(hw + outHit, hh + outHit) else rotCorner(hw, hh)
-                    if ((down.position - br).getDistance() < hitR) {
-                      mode = "rotate"
-                      target = sel0
-                      rotCenter = Offset(cx, cy)
-                      rotStart = Math.toDegrees(kotlin.math.atan2((down.position.y - cy).toDouble(), (down.position.x - cx).toDouble())).toFloat()
-                      rotBase = sel0.transform.rotation
-                    } else if ((down.position - bl).getDistance() < hitR || (!tinyHit && ((down.position - tl).getDistance() < hitR || (down.position - tr).getDistance() < hitR))) {
-                      mode = "resize"
-                      target = sel0
-                      startScale = sel0.transform.scale
-                      startDist = (down.position - Offset(cx, cy)).getDistance().coerceAtLeast(1f)
-                    }
-                  }
-                  if (mode == "pan") {
-                    val hit = DocRenderer.hitTest(d0, down.position.x / k, down.position.y / k)
-                    if (hit != null) {
-                      target = hit
-                      if (hit.id != selId) vm.select(hit.id)
-                    }
-                  }
-
-                  val tgt = target
-                  if (tgt != null) {
-                    dragId = tgt.id
-                    dragBitmap = DocRenderer.renderLayerOnly(d0, tgt, 360, vm.assetsDir)
-                  }
-
-                  var total = Offset.Zero
-                  var zoom = 1f
-                  var rot = 0f
-                  var factor = 1f
-                  var moved = false
-                  var finalPos = Offset(tgt?.transform?.x ?: 0f, tgt?.transform?.y ?: 0f)
-
-                  while (true) {
-                    val ev = awaitPointerEvent()
-                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                    if (!ch.pressed) break
-                    if (tgt == null) continue
-                    if (mode == "rotate") {
-                      val a = Math.toDegrees(kotlin.math.atan2((ch.position.y - rotCenter.y).toDouble(), (ch.position.x - rotCenter.x).toDouble())).toFloat()
-                      rot = rotBase + (a - rotStart)
-                      dragRot = rot
-                      moved = true
-                      ch.consume()
-                    } else if (mode == "resize") {
-                      val b = DocRenderer.boundsOf(d0, tgt)
-                      val cx = (b.centerX() + tgt.transform.x) * k
-                      val cy = (b.centerY() + tgt.transform.y) * k
-                      val dist = (ch.position - Offset(cx, cy)).getDistance().coerceAtLeast(1f)
-                      factor = (dist / startDist).coerceIn(0.15f, 8f)
-                      dragZoom = factor
-                      moved = true
-                      ch.consume()
-                    } else {
-                      total += ch.positionChange()
-                      if (ev.changes.size > 1) {
-                        zoom *= ev.calculateZoom()
-                        rot += ev.calculateRotation()
-                      }
-                      if (total.getDistance() > slop) {
-                        moved = true
-                        val px = tgt.transform.x + total.x / k
-                        val py = tgt.transform.y + total.y / k
-                        val snap = snapTransform(d0, tgt, px, py, 14f / k)
-                        finalPos = Offset(snap.x, snap.y)
-                        guidesV = snap.vGuides
-                        guidesH = snap.hGuides
-                        dragPan = Offset((snap.x - tgt.transform.x) * k, (snap.y - tgt.transform.y) * k)
-                        dragZoom = zoom
-                        dragRot = rot
-                        ch.consume()
-                      }
-                    }
-                  }
-
-                  if (tgt != null) {
-                    if (mode == "rotate") {
-                      if (moved) vm.setRotation(rot)
-                    } else if (mode == "resize") {
-                      if (moved) vm.setScale(startScale * factor)
-                    } else if (moved) {
-                      vm.dragTo(finalPos.x, finalPos.y, zoom, rot)
-                    }
-                  } else if (total.getDistance() < slop) {
-                    vm.select(null)
-                  }
-                  dragId = null
-                  val oldDrag = dragBitmap
-                  dragBitmap = null
-                  oldDrag?.recycle()
-                  dragPan = Offset.Zero
-                  dragZoom = 1f
-                  dragRot = 0f
-                  guidesV = emptyList()
-                  guidesH = emptyList()
-                }
+          if (activeTool == "crop") {
+            // Four real handles with their own hit areas, positioned from the same numbers the
+            // card itself is laid out with. One canvas with proximity maths failed three times.
+            val dpPerUnit = cardWidth.value / doc.width.toFloat()
+            val r = cropRect ?: android.graphics.RectF(0f, 0f, doc.width.toFloat(), doc.height.toFloat())
+            Canvas(Modifier.matchParentSize().zIndex(2f)) {
+              val kk = size.width / doc.width.toFloat()
+              val l = r.left * kk
+              val t = r.top * kk
+              val rt = r.right * kk
+              val bt = r.bottom * kk
+              val dim = Color.Black.copy(alpha = 0.45f)
+              drawRect(dim, topLeft = Offset(0f, 0f), size = Size(size.width, t))
+              drawRect(dim, topLeft = Offset(0f, bt), size = Size(size.width, size.height - bt))
+              drawRect(dim, topLeft = Offset(0f, t), size = Size(l, bt - t))
+              drawRect(dim, topLeft = Offset(rt, t), size = Size(size.width - rt, bt - t))
+              drawRect(Color.White, topLeft = Offset(l, t), size = Size(rt - l, bt - t), style = Stroke(width = 2.dp.toPx()))
+            }
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            fun dragEdge(which: String, dx: Float, dy: Float) {
+              val rr = cropRect ?: android.graphics.RectF(0f, 0f, doc.width.toFloat(), doc.height.toFloat())
+              val kx = dx / (dpPerUnit * density.density)
+              val ky = dy / (dpPerUnit * density.density)
+              val minSide = 64f
+              when (which) {
+                "l" -> rr.left = (rr.left + kx).coerceIn(0f, rr.right - minSide)
+                "r" -> rr.right = (rr.right + kx).coerceIn(rr.left + minSide, doc.width.toFloat())
+                "t" -> rr.top = (rr.top + ky).coerceIn(0f, rr.bottom - minSide)
+                "b" -> rr.bottom = (rr.bottom + ky).coerceIn(rr.top + minSide, doc.height.toFloat())
               }
-          )
-        }
+              cropRect = android.graphics.RectF(rr)
+            }
+            val cxU = (r.left + r.right) / 2f
+            val cyU = (r.top + r.bottom) / 2f
+            listOf(
+              Triple("l", r.left, cyU),
+              Triple("r", r.right, cyU),
+              Triple("t", cxU, r.top),
+              Triple("b", cxU, r.bottom)
+            ).forEach { (which, xU, yU) ->
+              val vertical = which == "l" || which == "r"
+              Box(
+                Modifier
+                  .offset(x = (xU * dpPerUnit).dp - 22.dp, y = (yU * dpPerUnit).dp - 22.dp)
+                  .size(44.dp)
+                  .zIndex(4f)
+                  .pointerInput(which, doc.id) {
+                    detectDragGestures(
+                      onDrag = { change, amount ->
+                        change.consume()
+                        dragEdge(which, amount.x, amount.y)
+                      }
+                    )
+                  },
+                contentAlignment = Alignment.Center
+              ) {
+                Box(
+                  Modifier
+                    .size(if (vertical) 6.dp else 22.dp, if (vertical) 22.dp else 6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(Teal)
+                )
+              }
+            }
+          }
       }
-
-      if (sheetOpen) {
+      // The sheet is kept in the composition even when it is closed. Removing this whole
+      // subtree in the same frame the selection clears is what crashed the app on delete:
+      // a LayoutNode was torn down twice (NullPointerException in LayoutNode.onChildRemoved).
+      // Collapsing it to zero height costs nothing and never removes the node.
+      run {
         EditorSheet(
           modifier = Modifier.align(Alignment.BottomCenter),
+          visible = sheetOpen && !sheetHeld,
           t = t,
           tool = activeTool,
           layer = selected,
@@ -740,7 +935,16 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
           drawColor = drawColor,
           drawWidth = drawWidth,
           onDrawColor = { drawColor = it; pickColor(it) },
-          onDrawWidth = { drawWidth = it }
+          onDrawWidth = { drawWidth = it },
+          onApplyCrop = {
+            val r = cropRect
+            // an untouched frame is not a crop: applying it would only add an undo step
+            val changed = r != null && (r.left > 2f || r.top > 2f ||
+              r.width() < doc.width - 2f || r.height() < doc.height - 2f)
+            if (r != null && changed) vm.applyCrop(r.left, r.top, r.width(), r.height())
+            cropRect = null
+            activeTool = ""
+          }
         )
       }
     }
@@ -752,9 +956,9 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
     androidx.compose.runtime.LaunchedEffect(selected?.id) { openSlot = "" }
     val slots = mutableListOf(RailSlot("add", "إضافة", Icons.Filled.Add))
     if (selected == null) {
-      slots += RailSlot("transform", "تحويل", Icons.Filled.Transform)
+      slots += RailSlot("crop", "قص", Icons.Filled.Crop)
       slots += RailSlot("look", "مظهر", Icons.Filled.Palette)
-      slots += RailSlot("ai", "AI", Icons.Filled.AutoAwesome)
+      slots += RailSlot("ai", "AI", Icons.Filled.AutoAwesome, enabled = false)
       slots += RailSlot("layers", "طبقات", Icons.Filled.Layers)
     } else {
       when (selected.kind) {
@@ -784,31 +988,26 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
     slots += RailSlot("export", "تصدير", Icons.Filled.IosShare)
     val chips: List<SubChip> = when (openSlot) {
       "add" -> listOf(
-        SubChip("نص", true) { vm.addText(); openSlot = "" },
-        SubChip("صورة", true) { pickImage.launch("image/*"); openSlot = "" },
-        SubChip("عنصر", true) { activeTool = "elements"; openSlot = "" },
-        SubChip("شكل", true) { vm.addShape("rect"); openSlot = "" },
-        SubChip("خلفية", true) { activeTool = "background"; openSlot = "" },
-        SubChip("رسم حر", true) { vm.select(null); activeTool = "draw"; openSlot = "" }
-      )
-      "transform" -> listOf(
-        SubChip("تحجيم", selected != null) { activeTool = "" },
-        SubChip("تدوير ٩٠", selected != null) { selected?.let { vm.setRotation((it.transform.rotation + 90f) % 360f) } },
-        SubChip(t.flipH, selected != null) { vm.flipHorizontal() },
-        SubChip(t.flipV, selected != null) { vm.flipVertical() },
-        SubChip("محاذاة", true) { activeTool = "layers"; openSlot = "" }
+        SubChip("نص", true, Icons.Filled.TextFields) { vm.addText(); openSlot = "" },
+        SubChip("خط", true, Icons.Filled.FontDownload) { activeTool = "fonts"; openSlot = "" },
+        SubChip("ملصق", true, Icons.Filled.EmojiEmotions) { activeTool = "stickers"; openSlot = "" },
+        SubChip("خلفية", true, Icons.Filled.Palette) { activeTool = "background"; openSlot = "" },
+        SubChip(t.flipH, selected != null, Icons.Filled.Flip) { vm.flipHorizontal(); openSlot = "" },
+        SubChip(t.flipV, selected != null, Icons.Filled.SwapVert) { vm.flipVertical(); openSlot = "" },
+        SubChip("طبقات", true, Icons.Filled.Layers) { activeTool = "layers"; openSlot = "" },
+        SubChip("تصدير", true, Icons.Filled.IosShare) { showExport = true; openSlot = "" },
+        // entries he did not name, kept because they exist and work
+        SubChip("صورة", true, Icons.Filled.Image) { pickImage.launch("image/*"); openSlot = "" },
+        SubChip("عنصر", true, Icons.Filled.Widgets) { activeTool = "elements"; openSlot = "" },
+        SubChip(t.drawFree, true, Icons.Filled.Brush) { vm.select(null); activeTool = "draw"; openSlot = "" }
       )
       "look" -> listOf(
         SubChip("خلفية", true) { activeTool = "background"; openSlot = "" },
         SubChip("لون", selected != null) { activeTool = "" },
         SubChip("ظل", selected != null) { vm.setShadow(if ((selected?.text?.shadow ?: selected?.shape?.shadow ?: 0f) > 0f) 0f else 0.35f) },
-        SubChip("ضرب", selected != null) { vm.setBlendMode("multiply") },
-        SubChip("شاشة", selected != null) { vm.setBlendMode("screen") },
-        SubChip("تراكب", selected != null) { vm.setBlendMode("overlay") },
-        SubChip("عادي", selected != null) { vm.setBlendMode("normal") }
       )
       "ai" -> listOf(
-        SubChip("إزالة الخلفية", true) { onRemoveBg() },
+        SubChip("إزالة الخلفية", false) {},
         SubChip("تحسين الصورة", false) {},
         SubChip("توسيع الإطار", false) {},
         SubChip("ملء الفراغ", false) {}
@@ -835,7 +1034,12 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
     }
     EditorRail(slots, openSlot, chips, onSlot = { key ->
       openSlot = if (openSlot == key) "" else key
-      if (key.startsWith("obj:")) activeTool = ""
+      if (key == "obj:خطوط") activeTool = "fonts" else if (key.startsWith("obj:")) activeTool = ""
+      if (key == "crop") {
+        vm.select(null)
+        activeTool = ""
+        cropScreen = true
+      }
     })
   }
 
@@ -1004,8 +1208,8 @@ private fun EditorTopBar(
   }
 }
 
-private data class RailSlot(val key: String, val label: String, val icon: ImageVector)
-private data class SubChip(val label: String, val enabled: Boolean, val run: () -> Unit)
+private data class RailSlot(val key: String, val label: String, val icon: ImageVector, val enabled: Boolean = true)
+private data class SubChip(val label: String, val enabled: Boolean, val icon: androidx.compose.ui.graphics.vector.ImageVector? = null, val run: () -> Unit)
 
 @Composable
 private fun EditorRail(
@@ -1018,17 +1222,21 @@ private fun EditorRail(
     Column(Modifier.fillMaxWidth()) {
       // the sub-strip of whichever slot is open: icon and label chips, scrollable, never clipped
       if (chips.isNotEmpty()) {
-        // chips wrap onto a second line instead of running off the screen edge
-        FlowRow(
-          Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-          verticalArrangement = Arrangement.Center
+        // the strip scrolls sideways: entries stay reachable however many there are
+        androidx.compose.foundation.lazy.LazyRow(
+          Modifier.fillMaxWidth(),
+          contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-          chips.forEach { c ->
+          items(chips.size) { i ->
+            val c = chips[i]
             AssistChip(
               onClick = { if (c.enabled) c.run() },
               enabled = c.enabled,
-              label = { Text(c.label, fontSize = 10.5.sp, maxLines = 1) },
-              modifier = Modifier.padding(end = 3.dp)
+              label = { Text(c.label, fontSize = 11.sp, maxLines = 1) },
+              leadingIcon = c.icon?.let { ic ->
+                { Icon(ic, contentDescription = null, modifier = Modifier.size(15.dp)) }
+              }
             )
           }
         }
@@ -1039,6 +1247,24 @@ private fun EditorRail(
       ) {
         slots.forEach { item ->
           val active = activeSlot == item.key
+          if (!item.enabled) {
+            // nothing live behind this slot yet, so it must not read as a working control
+            Column(
+              Modifier.weight(1f).padding(vertical = 4.dp),
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.Center
+            ) {
+              Box(
+                Modifier.size(40.dp).clip(RoundedCornerShape(13.dp)).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                contentAlignment = Alignment.Center
+              ) {
+                Icon(item.icon, contentDescription = item.label, tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f), modifier = Modifier.size(20.dp))
+              }
+              Spacer(Modifier.height(5.dp))
+              Text(item.label, fontSize = 10.sp, maxLines = 1, color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+            }
+            return@forEach
+          }
           Column(
             Modifier
               .weight(1f)
@@ -1098,9 +1324,11 @@ private fun EditorSheet(
   drawColor: Int = 0xFF0F172A.toInt(),
   drawWidth: Float = 12f,
   onDrawColor: (Int) -> Unit = {},
-  onDrawWidth: (Float) -> Unit = {}
+  onDrawWidth: (Float) -> Unit = {},
+  onApplyCrop: () -> Unit = {},
+  visible: Boolean = true
 ) {
-  val sheetH = if (tool == "layers") LayersSheetHeight else if (tool == "draw") 176.dp else SheetHeight
+  val sheetH = if (!visible) 0.dp else if (tool == "layers") LayersSheetHeight else if (tool == "draw") 176.dp else SheetHeight
   Surface(
     modifier = modifier.fillMaxWidth().height(sheetH),
     color = MaterialTheme.colorScheme.surface,
@@ -1117,10 +1345,13 @@ private fun EditorSheet(
         }
         Text(
           text = when {
-            tool == "draw" -> "رسم حر"
+            tool == "crop" -> "قص"
+            tool == "fonts" -> "الخطوط"
+            tool == "draw" -> t.drawFree
             tool == "layers" -> t.layers
             tool == "background" -> t.background
-            tool == "elements" -> t.elements
+            tool == "elements" -> "العناصر"
+            tool == "stickers" -> "الملصقات"
             layer?.kind == LayerKind.TEXT -> t.text
             layer?.kind == LayerKind.SHAPE -> t.shape
             layer?.kind == LayerKind.IMAGE -> t.image
@@ -1143,6 +1374,14 @@ private fun EditorSheet(
           .padding(horizontal = 16.dp).padding(bottom = 8.dp)
       ) {
         when {
+          tool == "crop" -> {
+            Text("اسحب حواف الإطار على مساحة التصميم، وبعدين اضغط تطبيق.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              Button(onClick = onApplyCrop, modifier = Modifier.weight(1f), shape = RoundedCornerShape(50)) { Text("تطبيق القص") }
+              OutlinedButton(onClick = onClose, modifier = Modifier.weight(1f), shape = RoundedCornerShape(50)) { Text(t.cancel) }
+            }
+          }
           tool == "draw" -> {
             FlowRow(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.Center) {
               RowColors.forEach { c ->
@@ -1150,7 +1389,20 @@ private fun EditorSheet(
               }
             }
             Spacer(Modifier.height(6.dp))
-            SliderRow("السمك", drawWidth, 2f..60f) { onDrawWidth(it) }
+            SliderRow(t.thickness, drawWidth, 2f..60f) { onDrawWidth(it) }
+          }
+          tool == "stickers" -> {
+            EmojiStickers(onPick = { sym -> vm.addEmoji(sym); onClose() })
+            ElementLibrary(
+            groups = stickerGroups,
+            onPick = { key ->
+              if (key.startsWith("group:")) vm.addGroupPreset(key.removePrefix("group:"))
+              else if (key.startsWith("pattern:")) vm.addShape("rect", pattern = key.removePrefix("pattern:"))
+              else vm.addShape(key)
+              onClose()
+            },
+            onImport = onImport
+            )
           }
           tool == "elements" -> ElementLibrary(
             onPick = { key ->
@@ -1163,6 +1415,7 @@ private fun EditorSheet(
           )
           tool == "layers" -> LayersList(t, layers, selectedId, vm, onLayerPicked)
           tool == "background" -> BackgroundPanel(t, doc, recents, vm, onColor, onPickBackground)
+          tool == "fonts" -> FontsPanel(t, layer, vm, fontTick, onImport)
           layer != null && layer.kind == LayerKind.TEXT -> TextPanel(t, layer, recents, vm, onColor, fontTick, onImport)
           layer != null && layer.kind == LayerKind.BACKGROUND -> BackgroundLayerPanel(t, layer, vm, onPickBackground)
           layer != null && layer.kind == LayerKind.SHAPE -> ShapePanel(t, layer, recents, vm, onColor, onPickShapeImage)
@@ -1254,7 +1507,9 @@ private fun TextPanel(t: T, layer: LayerModel, recents: List<Int>, vm: EditorVie
         FilterChip(selected = false, onClick = { vm.clearSpans() }, label = { Text("مسح التنسيق", fontSize = 12.sp, maxLines = 1) }, colors = tealChipColors())
       }
     } else {
-      SliderRow(t.size, tp.fontSize, 24f..320f) { vm.setFontSize(it) }
+      SliderRow(t.size, tp.fontSize, 8f..320f) { vm.setFontSize(it) }
+      // ارتفاع: the distance from one line to the next inside this text layer
+      SliderRow("ارتفاع السطر", tp.lineSpacing, 0.7f..2.2f) { vm.setLineSpacing(it) }
       // the slider is for feel, the field is for exact numbers
       // not keyed on tp.fontSize: the field must keep what the user types while it sets the size
       var sizeText by remember { mutableStateOf(tp.fontSize.roundToInt().toString()) }
@@ -1266,7 +1521,7 @@ private fun TextPanel(t: T, layer: LayerModel, recents: List<Int>, vm: EditorVie
           onValueChange = { v ->
             val digits = v.filter { it.isDigit() }.take(3)
             sizeText = digits
-            digits.toFloatOrNull()?.let { vm.setFontSize(it.coerceIn(24f, 320f)) }
+            digits.toFloatOrNull()?.let { vm.setFontSize(it.coerceIn(8f, 320f)) }
           },
           singleLine = true,
           modifier = Modifier.width(92.dp),
@@ -1512,12 +1767,12 @@ private fun CommonPanel(t: T, layer: LayerModel, recents: List<Int>, vm: EditorV
   Text(t.blendMode, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
   FlowRow(Modifier.fillMaxWidth().padding(top = 2.dp)) {
     listOf(
-      "normal" to "عادي",
-      "multiply" to "ضرب",
-      "screen" to "شاشة",
-      "overlay" to "تراكب",
-      "darken" to "داكن",
-      "lighten" to "فاتح"
+      "normal" to t.blendNormal,
+      "multiply" to t.blendMultiply,
+      "screen" to t.blendScreen,
+      "overlay" to t.blendOverlay,
+      "darken" to t.blendDarken,
+      "lighten" to t.blendLighten
     ).forEach { (mode, label) ->
       FilterChip(
         selected = layer.blendMode == mode,
@@ -1571,6 +1826,38 @@ private fun EmptyPanel(t: T, onPickImage: () -> Unit) {
       Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
       Spacer(Modifier.width(8.dp))
       Text(t.pickImage)
+    }
+  }
+}
+
+@Composable
+private fun FontsPanel(t: T, layer: LayerModel?, vm: EditorViewModel, fontTick: Int, onImportFont: () -> Unit) {
+  val tp = layer?.text ?: studio.noorcut.app.core.model.TextProps()
+  // the section exists whether or not a text layer is selected; it only acts when there is one
+  val live = layer != null && layer.kind == LayerKind.TEXT
+  Column(Modifier.fillMaxWidth()) {
+    if (!live) {
+      Text(
+        "اختار نص من التصميم عشان الخط والمقاس يتطبقوا عليه.",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+      )
+      Spacer(Modifier.height(8.dp))
+    }
+    Box(Modifier.fillMaxWidth()) {
+      Column(Modifier.fillMaxWidth().alpha(if (live) 1f else 0.4f)) {
+        Text("الخط", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        FontRow(t, tp, vm, fontTick, onImportFont)
+        Spacer(Modifier.height(6.dp))
+        SliderRow(t.size, tp.fontSize, 8f..320f) { vm.setFontSize(it) }
+        SliderRow("ارتفاع السطر", tp.lineSpacing, 0.7f..2.2f) { vm.setLineSpacing(it) }
+        // room under the last row, so scrolling to the end never leaves a half-cut control
+        Spacer(Modifier.height(18.dp))
+      }
+      // inert, not hidden: taps are swallowed so nothing moves behind the hint
+      if (!live) {
+        Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { } })
+      }
     }
   }
 }
@@ -1895,37 +2182,78 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawGroupThumb(key:
   }
 }
 
-@Composable
-private fun ElementLibrary(onPick: (String) -> Unit, onImport: () -> Unit = {}) {
-  val groups = listOf(
-    "خلفيات جاهزة" to listOf(
-      "group:bg:paper" to "ورق", "group:bg:grid" to "شبكة", "group:bg:bands" to "شرائح", "group:bg:gradient" to "تدرّج"
-    ),
-    "مجموعات جاهزة" to listOf(
-      "group:ribbon" to "شريط", "group:badge" to "وسام", "group:button" to "زر", "group:card" to "كارت"
-    ),
-    "أوسمة وأسعار" to listOf(
-      "group:badge:seal" to "ختم", "group:badge:star" to "نجمة", "group:tag:price" to "سعر", "group:tag:callout" to "دعوة",
-      "group:tag:number" to "ترقيم", "group:tag:label" to "شيب", "group:tag:sale" to "تخفيض", "group:line:divider" to "فاصل"
-    ),
-    "كروت" to listOf(
-      "group:card:quote" to "اقتباس"
-    ),
-    "أشكال" to listOf(
-      "rect" to "مستطيل", "round" to "مستدير", "circle" to "دائرة", "pill" to "كبسولة",
-      "triangle" to "مثلث", "diamond" to "معين", "hex" to "سدادس"
-    ),
-    "شارات وأوسمة" to listOf(
-      "star" to "نجمة", "burst" to "انفجار", "seal" to "ختم", "badge" to "شارة",
-      "ribbon" to "شريط", "crown" to "تاج", "sparkle" to "بريق", "ring" to "حلقة"
-    ),
-    "أسهم وعناصر" to listOf(
-      "arrow" to "سهم", "leader" to "خط دقيق", "chevron" to "زاوية", "line" to "خط", "dotsline" to "نقاط", "quote" to "اقتباس", "heart" to "قلب"
-    ),
-    "أنماط" to listOf(
-      "pattern:dots" to "نقاط", "pattern:stripes" to "خطوط", "pattern:grid" to "شبكة", "pattern:waves" to "موج"
-    )
+// stickers and elements are two different things and used to open the same panel with the
+// same title, so the sticker tab showed shapes. Each tab now owns its own list.
+private val stickerGroups = listOf(
+  "أوسمة وأسعار" to listOf(
+    "group:badge:seal" to "ختم", "group:badge:star" to "نجمة", "group:tag:price" to "سعر", "group:tag:callout" to "دعوة",
+    "group:tag:number" to "ترقيم", "group:tag:label" to "شيب", "group:tag:sale" to "تخفيض", "group:line:divider" to "فاصل"
+  ),
+  "شارات وأوسمة" to listOf(
+    "star" to "نجمة", "burst" to "انفجار", "seal" to "ختم", "badge" to "شارة",
+    "ribbon" to "شريط", "crown" to "تاج", "sparkle" to "بريق", "ring" to "حلقة"
+  ),
+  "أسهم وعناصر" to listOf(
+    "arrow" to "سهم", "leader" to "خط دقيق", "chevron" to "زاوية", "line" to "خط", "dotsline" to "نقاط", "quote" to "اقتباس", "heart" to "قلب"
+  ),
+  "كروت" to listOf(
+    "group:card:quote" to "اقتباس"
   )
+)
+
+private val elementGroups = listOf(
+  "خلفيات جاهزة" to listOf(
+    "group:bg:paper" to "ورق", "group:bg:grid" to "شبكة", "group:bg:bands" to "شرائح", "group:bg:gradient" to "تدرّج"
+  ),
+  "مجموعات جاهزة" to listOf(
+    "group:ribbon" to "شريط", "group:badge" to "وسام", "group:button" to "زر", "group:card" to "كارت"
+  ),
+  "أشكال" to listOf(
+    "rect" to "مستطيل", "round" to "مستدير", "circle" to "دائرة", "pill" to "كبسولة",
+    "triangle" to "مثلث", "diamond" to "معين", "hex" to "سدادس"
+  ),
+  "أنماط" to listOf(
+    "pattern:dots" to "نقاط", "pattern:stripes" to "خطوط", "pattern:grid" to "شبكة", "pattern:waves" to "موج"
+  )
+)
+
+// Emoji stickers: the set people actually put on a poster, in short rows, drawn with the
+// system emoji font so nothing ships with the app. Tapping one adds it as a normal element.
+private val emojiRows = listOf(
+  "وجوه" to listOf("😀","😃","😄","😁","😆","😅","😂","🙂","😉","😊","😍","😘","😎","🤩","🥳","😏","😢","😭","😡","🤔"),
+  "قلوب وإيدين" to listOf("❤️","🧡","💛","💚","💙","💜","🖤","🤍","💔","💯","👏","🙌","👌","✌️","🤝","👍","👎","🙏","💪","✋"),
+  "رموز" to listOf("⭐","🌟","✨","⚡","🔥","💫","❗","❓","✅","❌","➕","➖","➗","♻️","🔔","📌","📎","🔗","💡","⚙️"),
+  "أكل" to listOf("☕","🍵","🧃","🥤","🍰","🎂","🧁","🍩","🍪","🍫","🍕","🍔","🍟","🍎","🍊","🍋","🍉","🍇","🍓","🥑"),
+  "طقس ومناسبات" to listOf("☀️","🌤️","⛅","🌧️","⛈️","❄️","🌈","🌙","🌙","🎉","🎊","🎈","🎁","🎀","🕯️","🎆","🎇","🏆","🥇","📣")
+)
+
+@Composable
+private fun EmojiStickers(onPick: (String) -> Unit) {
+  Column(Modifier.fillMaxWidth()) {
+    emojiRows.forEach { (title, list) ->
+      Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(vertical = 4.dp))
+      LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        items(list.size) { i ->
+          val sym = list[i]
+          Box(
+            Modifier.size(44.dp).clip(RoundedCornerShape(10.dp))
+              .background(MaterialTheme.colorScheme.surfaceVariant)
+              .clickable { onPick(sym) },
+            contentAlignment = Alignment.Center
+          ) { Text(sym, fontSize = 24.sp) }
+        }
+      }
+    }
+    Spacer(Modifier.height(6.dp))
+  }
+}
+
+@Composable
+private fun ElementLibrary(
+  groups: List<Pair<String, List<Pair<String, String>>>> = elementGroups,
+  onPick: (String) -> Unit,
+  onImport: () -> Unit = {}
+) {
   Column(Modifier.fillMaxWidth()) {
     androidx.compose.material3.OutlinedButton(
       onClick = onImport,
@@ -2199,7 +2527,9 @@ private fun LayersList(t: T, layers: List<LayerModel>, selectedId: String?, vm: 
               onDragStart = {
                 draggingId = layer.id
                 dragOffset = 0f
-                if (!multiMode) onPick(layer.id)
+                // select without leaving the list: onPick switches the sheet to the layer's panel,
+                // which is what made a long press look like "open settings" instead of a drag
+                if (!multiMode) vm.select(layer.id)
               },
               onDrag = { change, amount ->
                 change.consume()

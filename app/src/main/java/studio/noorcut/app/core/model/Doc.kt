@@ -48,7 +48,7 @@ data class TextSpan(
 @Serializable
 data class TextProps(
   val text: String = "",
-  val fontSize: Float = 72f,
+  val fontSize: Float = 40f,
   val color: Int = 0xFF1F2933.toInt(),
   val bold: Boolean = true,
   val align: Int = 1,
@@ -157,6 +157,9 @@ data class Doc(
   /** Colours this design has actually used, newest first; travels with the project. */
   val palette: List<Int> = emptyList(),
   val layers: List<LayerModel> = emptyList(),
+  /** Layers a crop left outside the smaller canvas. They are not a mistake the user made, so the
+   *  out-of-bounds banner stays quiet about them until he moves one himself. */
+  val cropMuted: List<String> = emptyList(),
   val updatedAt: Long = 0L,
   val schema: Int = 1
 )

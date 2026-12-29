@@ -23,6 +23,28 @@ class ProjectStore(private val context: Context) {
 
   fun newId(): String = UUID.randomUUID().toString()
 
+  /** A cached preview of the project, so the projects screen never shows an empty box. */
+  fun thumbFile(id: String): File = File(File(dirFor(id), "previews"), "thumb.png")
+
+  fun loadThumb(id: String): android.graphics.Bitmap? = try {
+    val f = thumbFile(id)
+    if (!f.exists() || f.length() == 0L) null else android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+  } catch (t: Throwable) {
+    android.util.Log.e("NCRAFT", "thumb read failed for $id: ${t.javaClass.simpleName}: ${t.message}")
+    null
+  }
+
+  fun saveThumb(id: String, bmp: android.graphics.Bitmap) {
+    try {
+      val f = thumbFile(id)
+      f.parentFile?.mkdirs()
+      f.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 90, it) }
+    } catch (t: Throwable) {
+      // a preview that never lands is invisible; say why instead of swallowing it
+      android.util.Log.e("NCRAFT", "thumb write failed for $id: ${t.javaClass.simpleName}: ${t.message}")
+    }
+  }
+
   fun save(doc: Doc): Boolean = try {
     val dir = dirFor(doc.id)
     val target = File(dir, "project.json")
@@ -30,6 +52,7 @@ class ProjectStore(private val context: Context) {
     tmp.writeText(json.encodeToString(Doc.serializer(), doc.copy(updatedAt = System.currentTimeMillis())))
     if (target.exists()) target.delete()
     tmp.renameTo(target)
+    thumbFile(doc.id).delete()
   } catch (t: Throwable) {
     false
   }
