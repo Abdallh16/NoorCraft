@@ -19,6 +19,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -58,6 +59,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import kotlin.math.roundToInt
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material.icons.filled.CheckBox
@@ -133,6 +135,7 @@ private val SheetHeight = 260.dp
 // the layer list used to float over the canvas at 440dp, which hid the poster he was judging.
 // it is a browsing panel now: shorter, scrolling, and the canvas keeps the room above it
 private val LayersSheetHeight = 300.dp
+private val LayersSheetMinHeight = 180.dp
 private val GuideColor = Color(0xFF7C3AED)
 // off by his call: their chrome samples a colour from the artwork, ours keeps its own
 private const val USE_DERIVED_ACCENT = false
@@ -166,6 +169,14 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
 
   var activeTool by remember { mutableStateOf("") }
   var openSlot by remember { mutableStateOf("") }
+  var layersSheetHeightDp by rememberSaveable { mutableStateOf(LayersSheetHeight.value) }
+  var workspaceHeightDp by remember { mutableStateOf(600f) }
+  var layersRenderedHeightDp by remember { mutableStateOf(LayersSheetHeight.value) }
+  val densityForSheet = androidx.compose.ui.platform.LocalDensity.current
+  val maxLayersHeight = (workspaceHeightDp * 0.65f)
+    .coerceAtMost(workspaceHeightDp - 150f)
+    .coerceAtLeast(LayersSheetMinHeight.value)
+  val clampedLayersHeightDp = layersSheetHeightDp.coerceIn(LayersSheetMinHeight.value, maxLayersHeight)
   var cropRect by remember { mutableStateOf<android.graphics.RectF?>(null) }
   // crop runs on its own screen, so nothing in the editor competes for the gesture
   var cropScreen by remember { mutableStateOf(false) }
@@ -354,7 +365,15 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
     EditorTopBar(t, doc.name, state.saved, state.canUndo, state.canRedo, state.undoDepth, state.redoDepth, exitEditor, { vm.undo() }, { vm.redo() }, { showExport = true }, onNameClick = { showSave = true })
 
     Box(
-      Modifier.fillMaxWidth().weight(1f).drawBehind {
+      Modifier
+        .fillMaxWidth()
+        .weight(1f)
+        .onSizeChanged { sz ->
+          if (sz.height > 0) {
+            workspaceHeightDp = with(densityForSheet) { sz.height.toDp().value }
+          }
+        }
+        .drawBehind {
         // a quiet dot grid under the canvas, so the canvas reads as a sheet on a workspace
         drawRect(CanvasBackdrop)
         val step = 18.dp.toPx()
@@ -371,7 +390,12 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
       }
     ) {
       BoxWithConstraints(
-        Modifier.fillMaxSize().padding(bottom = if (sheetOpen) if (activeTool == "layers") LayersSheetHeight else SheetHeight else 0.dp),
+        Modifier.fillMaxSize().padding(
+          bottom = if (sheetOpen) {
+            if (activeTool == "layers") layersRenderedHeightDp.coerceAtMost(clampedLayersHeightDp).dp
+            else SheetHeight
+          } else 0.dp
+        ),
         contentAlignment = Alignment.Center
       ) {
         // the rect the preview is actually drawn into, and the rect that receives touches:
@@ -1114,6 +1138,19 @@ fun EditorScreen(t: T, docId: String, onBack: () -> Unit, onRemoveBg: () -> Unit
             liveEraseCursor = null
           },
           onRestoreErase = { selected?.let { vm.clearEraseMask(it.id) } },
+          layersMaxHeight = clampedLayersHeightDp.dp,
+          onLayersResizeStart = {
+            if (layersRenderedHeightDp > 0f && layersSheetHeightDp > layersRenderedHeightDp) {
+              layersSheetHeightDp = layersRenderedHeightDp.coerceIn(LayersSheetMinHeight.value, maxLayersHeight)
+            }
+          },
+          onLayersResizeDelta = { deltaDp ->
+            val base = layersSheetHeightDp.coerceIn(LayersSheetMinHeight.value, maxLayersHeight)
+            layersSheetHeightDp = (base - deltaDp).coerceIn(LayersSheetMinHeight.value, maxLayersHeight)
+          },
+          onLayersRenderedHeight = { hDp ->
+            layersRenderedHeightDp = hDp
+          },
           onApplyCrop = {
             val r = cropRect
             // an untouched frame is not a crop: applying it would only add an undo step
@@ -1519,19 +1556,61 @@ private fun EditorSheet(
   onEraseWidth: (Float) -> Unit = {},
   onExitErase: () -> Unit = {},
   onRestoreErase: () -> Unit = {},
+  layersMaxHeight: androidx.compose.ui.unit.Dp = LayersSheetHeight,
+  onLayersResizeStart: () -> Unit = {},
+  onLayersResizeDelta: (Float) -> Unit = {},
+  onLayersRenderedHeight: (Float) -> Unit = {},
   onApplyCrop: () -> Unit = {},
   visible: Boolean = true
 ) {
-  val sheetH = if (!visible) 0.dp else if (tool == "layers") LayersSheetHeight else if (tool == "draw") 176.dp else if (tool == "erase") 200.dp else SheetHeight
+  val isLayersSheet = visible && tool == "layers"
+  val sheetDensity = androidx.compose.ui.platform.LocalDensity.current
+  val sheetH = if (!visible) 0.dp else if (tool == "draw") 176.dp else if (tool == "erase") 200.dp else SheetHeight
+  val latestResizeStart by rememberUpdatedState(onLayersResizeStart)
+  val latestResizeDelta by rememberUpdatedState(onLayersResizeDelta)
+  val dragHandleModifier = if (isLayersSheet) {
+    Modifier.pointerInput("layers_resize") {
+      detectVerticalDragGestures(
+        onDragStart = { latestResizeStart() },
+        onVerticalDrag = { change, dragAmount ->
+          change.consume()
+          latestResizeDelta(dragAmount / density)
+        }
+      )
+    }
+  } else Modifier
+  val surfaceModifier = if (isLayersSheet) {
+    modifier
+      .fillMaxWidth()
+      .heightIn(max = layersMaxHeight)
+      .onSizeChanged { sz ->
+        if (sz.height > 0) {
+          onLayersRenderedHeight(with(sheetDensity) { sz.height.toDp().value })
+        }
+      }
+  } else {
+    modifier.fillMaxWidth().height(sheetH)
+  }
   Surface(
-    modifier = modifier.fillMaxWidth().height(sheetH),
+    modifier = surfaceModifier,
     color = MaterialTheme.colorScheme.surface,
     shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
     shadowElevation = 18.dp
   ) {
-    Column(Modifier.fillMaxSize()) {
-      Box(Modifier.fillMaxWidth().padding(top = 7.dp), contentAlignment = Alignment.Center) {
-        Box(Modifier.size(width = 36.dp, height = 4.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.outline))
+    Column(if (isLayersSheet) Modifier.fillMaxWidth().wrapContentHeight() else Modifier.fillMaxSize()) {
+      Box(
+        Modifier
+          .fillMaxWidth()
+          .then(dragHandleModifier)
+          .padding(top = if (isLayersSheet) 8.dp else 7.dp, bottom = if (isLayersSheet) 4.dp else 0.dp),
+        contentAlignment = Alignment.Center
+      ) {
+        Box(
+          Modifier
+            .size(width = if (isLayersSheet) 44.dp else 36.dp, height = if (isLayersSheet) 4.5.dp else 4.dp)
+            .clip(RoundedCornerShape(2.dp))
+            .background(MaterialTheme.colorScheme.outline)
+        )
       }
       Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onClose, modifier = Modifier.size(40.dp)) {
@@ -1553,7 +1632,7 @@ private fun EditorSheet(
             layer?.kind == LayerKind.BACKGROUND -> t.background
             else -> t.addText
           },
-          modifier = Modifier.weight(1f),
+          modifier = Modifier.weight(1f).then(dragHandleModifier).padding(vertical = if (isLayersSheet) 8.dp else 0.dp),
           textAlign = androidx.compose.ui.text.style.TextAlign.Center,
           style = MaterialTheme.typography.titleSmall,
           fontWeight = FontWeight.SemiBold
@@ -1562,12 +1641,16 @@ private fun EditorSheet(
           Icon(Icons.Filled.Check, contentDescription = t.ok, tint = Teal, modifier = Modifier.size(20.dp))
         }
       }
-      // the body takes exactly what the header leaves inside the sheet's fixed height,
-      // so it is always bounded and always scrolls
-      Column(
+      // For layers, wrap short lists naturally without stretching; cap at layersMaxHeight and scroll otherwise.
+      // For all other tools, keep the existing fixed-height scrolling body unchanged.
+      val bodyModifier = if (isLayersSheet) {
+        Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())
+          .padding(horizontal = 16.dp).padding(bottom = 8.dp)
+      } else {
         Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
           .padding(horizontal = 16.dp).padding(bottom = 8.dp)
-      ) {
+      }
+      Column(bodyModifier) {
         when {
           tool == "crop" -> {
             Text("اسحب حواف الإطار على مساحة التصميم، وبعدين اضغط تطبيق.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
